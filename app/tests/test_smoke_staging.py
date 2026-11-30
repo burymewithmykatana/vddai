@@ -2,6 +2,8 @@
 
 from contextlib import nullcontext
 from copy import deepcopy
+from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -10,8 +12,10 @@ import ssl
 import subprocess
 import sys
 from unittest.mock import Mock, call
+from zlib import crc32
 
 import jwt
+from PIL import Image
 import pytest
 
 from scripts import smoke_staging as smoke
@@ -94,6 +98,7 @@ class Scenario:
         self.terminal_failure = False
         self.never_finishes = False
         self.submitted = False
+        self.upload_body = None
         self.clock = 0.0
         self.tokens = {
             role: jwt.encode(
@@ -135,6 +140,7 @@ class Scenario:
         if path == "/predictions" and method == "POST":
             assert token == self.tokens["owner"]
             assert b"image/png" in kwargs["body"]
+            self.upload_body = kwargs["body"]
             assert (self.pending / "run.json").is_file()
             if self.error_on_upload:
                 raise smoke.StagingSmokeError("transport_failed")
@@ -220,12 +226,146 @@ def test_complete_flow_checks_ownership_persistence_and_final_identity(scenario)
         3,
     )
     assert prediction == {"prediction_id": 1}
+    assert "fixture_sha256" not in run
     for private in (
         *scenario.tokens.values(),
         "owner-test-password",
         "feature_bank_path",
     ):
         assert private not in json.dumps([evidence, run, prediction])
+
+
+def write_fixture(tmp_path):
+    fixture = tmp_path / "approved-input.png"
+    Image.new("RGB", (81, 47), color=(7, 23, 115)).save(fixture, format="PNG")
+    digest = sha256(fixture.read_bytes()).hexdigest()
+    return fixture, digest
+
+
+def test_fixture_upload_uses_verified_bytes_and_binds_pending_record(
+    scenario, tmp_path, monkeypatch
+):
+    fixture, digest = write_fixture(tmp_path)
+    verified_bytes = fixture.read_bytes()
+    scenario.result.update(image_width=81, image_height=47)
+    load_accounts = smoke._load_accounts
+
+    def replace_fixture_after_preflight(*args):
+        fixture.write_bytes(b"changed after preflight")
+        return load_accounts(*args)
+
+    monkeypatch.setattr(smoke, "_load_accounts", replace_fixture_after_preflight)
+    evidence = smoke.smoke_staging(
+        **scenario.args, fixture_file=str(fixture), fixture_sha256=digest.upper()
+    )
+
+    assert evidence["verdict"] == "PASS"
+    assert evidence["schema_version"] == "vddai.staging_smoke.v2"
+    assert "fixture_sha256" not in evidence
+    run = json.loads((scenario.pending / "run.json").read_text(encoding="utf-8"))
+    assert run["run_id"] == evidence["run_id"]
+    assert run["fixture_sha256"] == digest
+    assert str(fixture) not in json.dumps([evidence, run])
+    assert scenario.upload_body.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0] == (
+        verified_bytes
+    )
+
+
+def assert_fixture_preflight_failure(scenario, options, expected_error):
+    evidence = smoke.smoke_staging(**scenario.args, **options)
+    assert evidence["stage"] == "preflight"
+    assert evidence["error_code"] == expected_error
+    assert evidence["cleanup_status"] == "not_required"
+    assert not scenario.calls and not scenario.pending.exists()
+
+
+@pytest.mark.parametrize(
+    ("override", "expected_error"),
+    [
+        ({"fixture_sha256": None}, "fixture_options_required_together"),
+        ({"fixture_file": None}, "fixture_options_required_together"),
+        ({"fixture_sha256": "invalid"}, "invalid_fixture_sha256"),
+        ({"fixture_sha256": "0" * 64}, "fixture_checksum_mismatch"),
+        ({"fixture_file": "relative.png"}, "invalid_fixture_file"),
+        ({"fixture_file": str(smoke.ROOT / "readme.md")}, "invalid_fixture_file"),
+    ],
+)
+def test_invalid_fixture_options_stop_before_network(
+    scenario, tmp_path, override, expected_error
+):
+    fixture, digest = write_fixture(tmp_path)
+    options = {"fixture_file": str(fixture), "fixture_sha256": digest, **override}
+    assert_fixture_preflight_failure(scenario, options, expected_error)
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected_error"),
+    [
+        ("MAX_FIXTURE_BYTES", "invalid_fixture_size"),
+        ("MAX_FIXTURE_PIXELS", "invalid_fixture_dimensions"),
+    ],
+)
+def test_fixture_limits_stop_before_network(
+    scenario, tmp_path, monkeypatch, limit, expected_error
+):
+    fixture, digest = write_fixture(tmp_path)
+    monkeypatch.setattr(smoke, limit, 1)
+    options = {"fixture_file": str(fixture), "fixture_sha256": digest}
+    assert_fixture_preflight_failure(scenario, options, expected_error)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_error"),
+    [
+        (None, "invalid_fixture_file"),
+        (b"", "invalid_fixture_size"),
+        (b"not a PNG", "invalid_fixture_png"),
+    ],
+)
+def test_invalid_fixture_file_stops_before_network(
+    scenario, tmp_path, content, expected_error
+):
+    fixture = tmp_path / "fixture.png"
+    if content is not None:
+        fixture.write_bytes(content)
+    options = {
+        "fixture_file": str(fixture),
+        "fixture_sha256": sha256(content or b"").hexdigest(),
+    }
+    assert_fixture_preflight_failure(scenario, options, expected_error)
+
+
+def test_fixture_with_undecodable_pixels_stops_before_network(scenario, tmp_path):
+    fixture, _ = write_fixture(tmp_path)
+    data = bytearray(fixture.read_bytes())
+    chunk_type = data.index(b"IDAT")
+    length = int.from_bytes(data[chunk_type - 4 : chunk_type], "big")
+    payload = chunk_type + 4
+    crc = payload + length
+    # Keep the chunk structure and CRC valid while breaking its compressed pixels.
+    data[payload:crc] = bytes(length)
+    data[crc : crc + 4] = crc32(data[chunk_type:crc]).to_bytes(4, "big")
+    fixture.write_bytes(data)
+
+    with Image.open(BytesIO(data)) as image:
+        image.verify()
+    with Image.open(BytesIO(data)) as image, pytest.raises(OSError):
+        image.load()
+
+    options = {"fixture_file": str(fixture), "fixture_sha256": sha256(data).hexdigest()}
+    assert_fixture_preflight_failure(scenario, options, "invalid_fixture_png")
+
+
+def test_fixture_requires_returned_dimensions_to_match(scenario, tmp_path):
+    fixture, digest = write_fixture(tmp_path)
+    evidence = smoke.smoke_staging(
+        **scenario.args, fixture_file=str(fixture), fixture_sha256=digest
+    )
+
+    assert evidence["error_code"] == "invalid_prediction_image"
+    assert evidence["prediction_id"] == 1
+    assert evidence["cleanup_status"] == "pending"
+    assert scenario.pending.is_dir()
 
 
 @pytest.mark.parametrize(
@@ -656,6 +796,8 @@ def test_direct_cli_runs_from_outside_repository(tmp_path):
     assert "--allow-staging-test-data" in result.stdout
     assert "--accounts-file" in result.stdout
     assert "--state-dir" in result.stdout
+    assert "--fixture-file" in result.stdout
+    assert "--fixture-sha256" in result.stdout
 
 
 def set_cli_arguments(monkeypatch, args, output):
@@ -681,6 +823,19 @@ def set_cli_arguments(monkeypatch, args, output):
             "--allow-staging-test-data",
         ],
     )
+
+
+def test_cli_passes_fixture_options_to_real_supervisor(scenario, monkeypatch, tmp_path):
+    fixture, _ = write_fixture(tmp_path)
+    output = tmp_path / "fixture-mismatch.json"
+    set_cli_arguments(monkeypatch, {**scenario.args, "timeout_seconds": 60}, output)
+    sys.argv.extend(["--fixture-file", str(fixture), "--fixture-sha256", "0" * 64])
+
+    assert smoke.main() == 1
+    evidence = json.loads(output.read_text(encoding="utf-8"))
+    assert evidence["error_code"] == "fixture_checksum_mismatch"
+    assert evidence["stage"] == "preflight"
+    assert not scenario.pending.exists()
 
 
 def test_cli_rejects_repository_evidence_destination_before_network(
