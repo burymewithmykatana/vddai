@@ -452,3 +452,42 @@ Serving result
 
 The invariant is simple: downstream outputs must never lose the ability to
 trace back to the manifest record and raw source file that produced them.
+
+
+## 11. Offline PatchCore candidate
+
+R1-02 adds a CPU-first image-level PatchCore experiment with a separately
+versioned candidate package. It uses the pinned Apache-2.0-labeled
+timm/resnet18.a1_in1k checkpoint, frozen ResNet-18 layer2 and layer3 patch
+features, a training-only 1,024-vector coreset, and a normal-validation 0.95
+quantile threshold. Source-byte hashes, sample identities, package members,
+the full code revision, and effective parameters are retained with the run.
+
+Use a clean committed checkout and an independently verified checkpoint. Run
+the five stages in order. The manifest, dataset and weights are local inputs.
+Generated outputs stay under the ignored artifacts directory.
+
+~~~powershell
+python -m ml.run_patchcore fit --manifest "<manifest.json>" --dataset-root "<tile-root>" --weights "<checkpoint>" --output artifacts/feature_banks/patchcore/<run>
+python -m ml.run_patchcore score-validation --manifest "<manifest.json>" --dataset-root "<tile-root>" --weights "<checkpoint>" --fit artifacts/feature_banks/patchcore/<run> --output artifacts/anomaly_scores/patchcore/<run>
+python -m ml.run_patchcore freeze --manifest "<manifest.json>" --weights "<checkpoint>" --fit artifacts/feature_banks/patchcore/<run> --validation artifacts/anomaly_scores/patchcore/<run> --output artifacts/models/patchcore/<run>
+python -m ml.run_patchcore evaluate --manifest "<manifest.json>" --dataset-root "<tile-root>" --candidate artifacts/models/patchcore/<run> --output artifacts/evaluations/patchcore/<run>
+python -m ml.run_patchcore record-evaluation --manifest "<manifest.json>" --evaluation artifacts/evaluations/patchcore/<run> --ledger artifacts/experiments/patchcore/<ledger.sqlite3>
+~~~
+
+The candidate is sealed before held-out images are scored. The importer
+checks score rows against the approved manifest and records checksums.
+Existing output directories and duplicate ledger run IDs fail closed. The
+recording command validates saved evidence without opening test images.
+
+The R1-02 run r1-02-cpu-v1 was scored at code revision 41432c5. Its 117
+held-out images yielded ROC-AUC 0.883838 and average precision 0.957540.
+At the frozen threshold 16.107386 it detected 46 of 84 anomalies and produced
+zero false positives among 33 normal images. On the measured Windows CPU host,
+p95 inference latency was 671.17 ms and peak process working set was about
+539 MiB. The remediation preserved its score table, package, ledger, and
+scoring revision.
+
+PatchCore is an offline candidate. The existing ResNet-18 KNN package remains
+the serving path. Registration, promotion, and a serving-contract change each
+require their respective approved workflow.

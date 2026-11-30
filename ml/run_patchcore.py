@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from io import StringIO
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 import os
@@ -221,12 +222,13 @@ def fit_bank(args: argparse.Namespace, manifest: DatasetManifest, basis: Basis) 
 def score_validation(
     args: argparse.Namespace, manifest: DatasetManifest, basis: Basis
 ) -> None:
-    fit, bank = load_fit(args.fit)
+    fit_path = member(args.fit, FIT_FILE)
+    consumed_fit_sha256 = sha256_file(fit_path)
+    fit, bank = load_fit(args.fit, expected_metadata=consumed_fit_sha256)
     if fit.basis != basis:
         raise PatchCoreError("Training bank does not match this manifest or revision.")
     expect_inputs(fit.inputs, split_records(manifest, "train"))
     records = split_records(manifest, "validation")
-    fit_path = member(args.fit, FIT_FILE)
     train_digests = {sample.sha256 for sample in fit.inputs}
     with staged_output(args.output) as staged:
         extractor = load_extractor(args.weights)
@@ -248,7 +250,7 @@ def score_validation(
             Validation(
                 schema_version=VALIDATION_SCHEMA,
                 basis=basis,
-                fit_sha256=sha256_file(fit_path),
+                fit_sha256=consumed_fit_sha256,
                 scores=scores,
             ),
         )
@@ -466,8 +468,10 @@ def evaluate(args: argparse.Namespace, manifest: DatasetManifest, basis: Basis) 
         )
 
 
-def read_scores(path: Path) -> list[TestScore]:
-    with path.open(newline="", encoding="utf-8") as handle:
+def read_scores(path: Path, data: bytes | None = None) -> list[TestScore]:
+    with StringIO(
+        (data if data is not None else path.read_bytes()).decode("utf-8"), newline=""
+    ) as handle:
         reader = csv.DictReader(handle)
         if tuple(reader.fieldnames or ()) != SCORE_COLUMNS:
             raise PatchCoreError("PatchCore evaluation score columns are invalid.")
@@ -508,13 +512,15 @@ def record_evaluation(args: argparse.Namespace, revision: str) -> None:
     loaded = load_candidate(candidate_path.parent)
     candidate = loaded.record
     scores_path = member(args.evaluation, SCORES_FILE)
+    score_bytes = scores_path.read_bytes()
+    score_digest = sha256_bytes(score_bytes)
     if (
         candidate.basis != evaluation.basis
         or evaluation.basis.code_revision != revision
         or evaluation.basis.dataset.manifest_fingerprint != APPROVED_MANIFEST
         or evaluation.candidate_id != candidate.candidate_id
         or evaluation.threshold != candidate.calibration.threshold
-        or sha256_file(scores_path) != evaluation.test_scores_sha256
+        or score_digest != evaluation.test_scores_sha256
         or evaluation.run_id != args.evaluation.name
         or not (
             timestamp(candidate.frozen_at_utc)
@@ -525,7 +531,14 @@ def record_evaluation(args: argparse.Namespace, revision: str) -> None:
         raise PatchCoreError(
             "Recorded evaluation lineage or score checksum is invalid."
         )
-    rows = read_scores(scores_path)
+    rows = read_scores(scores_path, score_bytes)
+    manifest = read_json_manifest(args.manifest)
+    if basis_for(manifest, revision) != evaluation.basis:
+        raise PatchCoreError("Evaluation manifest does not match the recorded basis.")
+    records = split_records(manifest, "test")
+    expect_inputs([row.sample for row in rows], records)
+    if [row.class_name for row in rows] != [record.class_name for record in records]:
+        raise PatchCoreError("Evaluation defect classes do not match the manifest.")
     disjoint_bytes(
         loaded.fit.inputs + [row.sample for row in loaded.validation.scores],
         [row.sample for row in rows],
@@ -556,7 +569,7 @@ def record_evaluation(args: argparse.Namespace, revision: str) -> None:
         TrackedArtifact(
             name,
             path.relative_to(PROJECT_ROOT).as_posix(),
-            sha256_file(path),
+            score_digest if name == "test_scores" else sha256_file(path),
             schema,
             "patchcore.resnet18_cpu.v1",
         )
@@ -649,6 +662,7 @@ def main(argv: list[str] | None = None) -> None:
         for option in ("manifest", "output", *options):
             subparser.add_argument(f"--{option}", type=Path, required=True)
     record = stages.add_parser("record-evaluation")
+    record.add_argument("--manifest", type=Path, required=True)
     record.add_argument("--evaluation", type=Path, required=True)
     record.add_argument("--ledger", type=Path, required=True)
     args = parser.parse_args(argv)

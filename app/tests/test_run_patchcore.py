@@ -1,6 +1,7 @@
 from argparse import Namespace
 from dataclasses import replace
 import json
+import csv
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,10 @@ def workflow(tmp_path, monkeypatch):
         evaluation=artifacts / "evaluations/patchcore/test",
         ledger=artifacts / "experiments/patchcore/ledger.sqlite3",
     )
+    paths.manifest = tmp_path / "manifest.json"
+    from ml.data.build_manifest import write_json_manifest
+
+    write_json_manifest(manifest, paths.manifest)
     return paths, manifest, run_patchcore.basis_for(manifest, REVISION)
 
 
@@ -281,3 +286,71 @@ def test_reported_metrics_must_match_scores_before_recording(workflow):
     with pytest.raises(PatchCoreError, match="metrics do not match"):
         run_patchcore.record_evaluation(paths, REVISION)
     assert not paths.ledger.exists()
+
+
+@pytest.mark.parametrize(
+    "mutation", ["substitute", "missing", "extra", "reorder", "label", "class"]
+)
+def test_import_rejects_self_consistent_non_manifest_rows(workflow, mutation):
+    paths, manifest, basis = workflow
+    _prepare(workflow)
+    run_patchcore.evaluate(
+        Namespace(**vars(paths), output=paths.evaluation), manifest, basis
+    )
+    scores_path = paths.evaluation / patchcore_artifacts.SCORES_FILE
+    with scores_path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if mutation == "substitute":
+        rows[0]["sample_id"] = "c" * 16
+        rows[0]["source_path"] = "test/good/other.png"
+    elif mutation == "missing":
+        rows.pop()
+    elif mutation == "extra":
+        extra = dict(rows[0])
+        extra["sample_id"] = "c" * 16
+        extra["source_path"] = "test/good/other.png"
+        rows.append(extra)
+    elif mutation == "reorder":
+        rows.reverse()
+    elif mutation == "label":
+        rows[0]["label"] = "1"
+    else:
+        rows[0]["class_name"] = "wrong"
+    with scores_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=run_patchcore.SCORE_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    report_path = paths.evaluation / patchcore_artifacts.EVALUATION_FILE
+    report = json.loads(report_path.read_text())
+    report["test_scores_sha256"] = patchcore_artifacts.sha256_file(scores_path)
+    report["test_sample_count"] = len(rows)
+    report_path.write_text(json.dumps(report))
+    with pytest.raises(PatchCoreError):
+        run_patchcore.record_evaluation(paths, REVISION)
+    assert not paths.ledger.exists()
+
+
+def test_validation_scores_bind_consumed_fit_when_bank_replaced(
+    workflow, monkeypatch, tmp_path
+):
+    paths, manifest, basis = workflow
+    _fit(paths, manifest, basis)
+    original = run_patchcore.load_extractor
+
+    def replace_fit(weights):
+        extractor = original(weights)
+        metadata = paths.fit / patchcore_artifacts.FIT_FILE
+        payload = json.loads(metadata.read_text())
+        payload["inputs"][0]["sha256"] = "sha256:" + "c" * 64
+        metadata.write_text(json.dumps(payload))
+        return extractor
+
+    monkeypatch.setattr(run_patchcore, "load_extractor", replace_fit)
+    run_patchcore.score_validation(
+        Namespace(**vars(paths), output=paths.validation), manifest, basis
+    )
+    with pytest.raises(PatchCoreError, match="validation scores do not match"):
+        run_patchcore.freeze(
+            Namespace(**vars(paths), output=paths.candidate), manifest, basis
+        )
+    assert not paths.candidate.exists()
