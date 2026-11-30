@@ -6,6 +6,7 @@ import argparse
 from datetime import UTC, datetime
 from hashlib import sha256
 import http.client
+from io import BytesIO
 import json
 import math
 import os
@@ -17,6 +18,7 @@ import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
 import uuid
+import warnings
 from typing import Any, TextIO
 from urllib.parse import urlsplit
 
@@ -26,6 +28,7 @@ if str(ROOT) not in sys.path:
 
 import jwt
 from jwt import InvalidTokenError
+from PIL import Image
 from pydantic import ValidationError
 from app.schemas.prediction import PredictionRead
 from scripts.prove_real_inference import (
@@ -37,6 +40,8 @@ from scripts.prove_real_inference import (
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_ACCOUNTS_BYTES = 16 * 1024
+MAX_FIXTURE_BYTES = 5 * 1024 * 1024
+MAX_FIXTURE_PIXELS = 16_777_216
 EVIDENCE_SCHEMA = "vddai.staging_smoke.v2"
 PENDING_DIRECTORY = "w8d4-pending"
 PREDICTION_NOT_FOUND = {"detail": "Prediction job not found."}
@@ -178,6 +183,38 @@ def _external_path(value: str | Path, error_code: str) -> Path:
     raise StagingSmokeError(error_code)
 
 
+def _load_fixture(path: str, expected_sha256: str) -> tuple[bytes, tuple[int, int]]:
+    fixture_path = _external_path(path, "invalid_fixture_file")
+    try:
+        if not fixture_path.is_file():
+            raise StagingSmokeError("invalid_fixture_file")
+        with fixture_path.open("rb") as handle:
+            data = handle.read(MAX_FIXTURE_BYTES + 1)
+    except OSError:
+        raise StagingSmokeError("invalid_fixture_file") from None
+    if not data or len(data) > MAX_FIXTURE_BYTES:
+        raise StagingSmokeError("invalid_fixture_size")
+    if sha256(data).hexdigest() != expected_sha256:
+        raise StagingSmokeError("fixture_checksum_mismatch")
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data), formats=["PNG"]) as image:
+                width, height = image.size
+                if width <= 0 or height <= 0 or width * height > MAX_FIXTURE_PIXELS:
+                    raise StagingSmokeError("invalid_fixture_dimensions")
+                image.verify()
+            # Pillow requires reopening the stream after verify() to decode it.
+            with Image.open(BytesIO(data), formats=["PNG"]) as image:
+                image.load()
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise StagingSmokeError("invalid_fixture_dimensions") from None
+    except (OSError, SyntaxError, ValueError):
+        raise StagingSmokeError("invalid_fixture_png") from None
+    return data, (width, height)
+
+
 def _load_accounts(path: str, target: str) -> tuple[dict[str, Any], dict[str, Any]]:
     accounts_path = _external_path(path, "invalid_accounts_file")
     try:
@@ -300,7 +337,12 @@ def _new_evidence(run_id: str) -> dict[str, Any]:
     }
 
 
-def _prediction(payload: Any, prediction_id: int, owner_id: int) -> dict[str, Any]:
+def _prediction(
+    payload: Any,
+    prediction_id: int,
+    owner_id: int,
+    image_size: tuple[int, int],
+) -> dict[str, Any]:
     if not isinstance(payload, dict) or set(payload) != set(
         PredictionRead.model_fields
     ):
@@ -317,7 +359,7 @@ def _prediction(payload: Any, prediction_id: int, owner_id: int) -> dict[str, An
         payload.get("image_format") != "PNG"
         or type(payload.get("image_width")) is not int
         or type(payload.get("image_height")) is not int
-        or (payload["image_width"], payload["image_height"]) != (64, 64)
+        or (payload["image_width"], payload["image_height"]) != image_size
     ):
         raise StagingSmokeError("invalid_prediction_image")
     try:
@@ -339,6 +381,8 @@ def smoke_staging(
     state_dir: str,
     timeout_seconds: float = 120,
     allow_staging_test_data: bool = False,
+    fixture_file: str | None = None,
+    fixture_sha256: str | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
     evidence = _new_evidence(run_id or uuid.uuid4().hex)
@@ -369,6 +413,15 @@ def smoke_staging(
         if os.path.lexists(pending):
             evidence["cleanup_status"] = "previous_run_pending"
             raise StagingSmokeError("unresolved_probe_run")
+        image_bytes = None
+        image_size = (64, 64)
+        if fixture_file is not None or fixture_sha256 is not None:
+            if fixture_file is None or fixture_sha256 is None:
+                raise StagingSmokeError("fixture_options_required_together")
+            if re.fullmatch(r"[0-9a-fA-F]{64}", fixture_sha256) is None:
+                raise StagingSmokeError("invalid_fixture_sha256")
+            fixture_sha256 = fixture_sha256.lower()
+            image_bytes, image_size = _load_fixture(fixture_file, fixture_sha256)
         owner, other = _load_accounts(accounts_file, target)
         owner_id = owner["id"]
         client = SmokeClient(target, timeout_seconds)
@@ -400,7 +453,9 @@ def smoke_staging(
                 raise StagingSmokeError("probe_history_not_empty")
         passed("authentication")
         stage("upload_queue")
-        body, media_type = _multipart_image_body(_create_probe_image())
+        body, media_type = _multipart_image_body(
+            image_bytes if image_bytes is not None else _create_probe_image()
+        )
         try:
             _reserve_pending(pending)
         except FileExistsError:
@@ -410,18 +465,18 @@ def smoke_staging(
             raise StagingSmokeError("pending_record_unavailable") from None
         evidence["cleanup_status"] = "pending"
         try:
-            _write_evidence(
-                pending / "run.json",
-                {
-                    "run_id": evidence["run_id"],
-                    "target": target,
-                    "expected_model_version": expected_model_version,
-                    "expected_package_id": expected_package_id,
-                    "started_at": evidence["started_at"],
-                    "owner_id": owner_id,
-                    "other_id": other["id"],
-                },
-            )
+            run_record = {
+                "run_id": evidence["run_id"],
+                "target": target,
+                "expected_model_version": expected_model_version,
+                "expected_package_id": expected_package_id,
+                "started_at": evidence["started_at"],
+                "owner_id": owner_id,
+                "other_id": other["id"],
+            }
+            if fixture_sha256 is not None:
+                run_record["fixture_sha256"] = fixture_sha256
+            _write_evidence(pending / "run.json", run_record)
             if os.name != "nt":
                 # Persist the reservation name in its parent before uploading.
                 _sync_directory(directory)
@@ -468,6 +523,7 @@ def smoke_staging(
                 ),
                 prediction_id,
                 owner_id,
+                image_size,
             )
             if payload["status"] == "completed":
                 if payload["model_version"] != expected_package_id:
@@ -484,12 +540,13 @@ def smoke_staging(
             ),
             prediction_id,
             owner_id,
+            image_size,
         )
         history = client.request("GET", "/predictions", 200, token=owner_token)
         if not isinstance(history, list) or len(history) != 1:
             raise StagingSmokeError("persisted_result_changed")
         try:
-            stored = _prediction(history[0], prediction_id, owner_id)
+            stored = _prediction(history[0], prediction_id, owner_id, image_size)
             serialized, fresh, historical = (
                 json.dumps(item, sort_keys=True, separators=(",", ":"), allow_nan=False)
                 for item in (payload, second, stored)
@@ -648,7 +705,13 @@ def main() -> int:
     parser.add_argument(
         "--allow-staging-test-data",
         action="store_true",
-        help="Authorize one synthetic prediction/image pending operator cleanup.",
+        help="Authorize one probe prediction and image pending operator cleanup.",
+    )
+    parser.add_argument(
+        "--fixture-file", help="Absolute path to an approved PNG outside Git."
+    )
+    parser.add_argument(
+        "--fixture-sha256", help="SHA-256 of the approved PNG as 64 hexadecimal digits."
     )
     parser.add_argument(
         "--accounts-file",
@@ -702,6 +765,8 @@ def main() -> int:
                         state_dir=str(directory),
                         timeout_seconds=args.timeout_seconds,
                         allow_staging_test_data=args.allow_staging_test_data,
+                        fixture_file=args.fixture_file,
+                        fixture_sha256=args.fixture_sha256,
                         run_id=evidence["run_id"],
                     )
                 )

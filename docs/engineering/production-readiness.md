@@ -2,8 +2,9 @@
 
 - Status: Current
 - Scope: v0.1.0 MVTec AD `tile` pilot
-- Gate: W7D4 production security and reliability, W8 delivery, W9 local observability and capacity
-- Baseline: Week 9 merged on 2026-11-28 (PR #23); live staging release remains unverified
+- Gate: W7D4 security and reliability, W8 delivery, W9 local observability and capacity, R1-01 inference on staging
+- Baseline: Week 9 merged on 2026-11-28 (PR #23)
+- Staging: R1-01 verified the immutable ResNet-18 KNN candidate on 2026-11-30
 
 ## Purpose
 
@@ -21,7 +22,7 @@ API whose `/health` response identifies the environment as `development` or
 
 [PR #23](https://github.com/burymewithmykatana/vddai/pull/23) merged the local observability and capacity implementation plus the dependency audit remediation. The recorded W9D5 independent QA result is 476 canonical tests and 172 strict PostgreSQL tests with zero skips. The later [dependency remediation review](../reviews/2026-11-28-pr23-dependency-audit.md) records 484 canonical and 172 strict tests with zero skips from Coder evidence, plus 81 independently reviewed focused tests. It also records a successful strict Windows audit and an image build, but a supplemental in-image audit could not resolve the CPU Torch wheel. These are separate, point-in-time results; do not infer exact-image audit coverage.
 
-The [merged revision's hosted workflow](https://github.com/burymewithmykatana/vddai/actions/runs/46164355971) is the source for CI and GHCR publication status. Historical W8D4 live HTTPS smoke and isolated application rollback evidence are recorded below; current-candidate staging verification, immutable staging capacity, operator-approved retention and remaining risk closure still require their own evidence and human approval. Local monitoring has no external notification receiver.
+The [merged revision's hosted workflow](https://github.com/burymewithmykatana/vddai/actions/runs/46164355971) records Week 9 CI and GHCR publication. W8D4 records earlier live HTTPS smoke and isolated application rollback. [R1-01 staging evidence](#r1-01-verified-staging-candidate) records two live fixture checks on the verified immutable candidate. Immutable staging capacity, operator-approved retention, and the remaining release risks have their own evidence and approval gates. Local monitoring has no external notification receiver.
 
 ## Gate outcome
 
@@ -155,10 +156,9 @@ The artifacts directory is mounted read-only and must contain the selected
 registry, package, feature bank, and ResNet checkpoint. Confirm the expected
 identity through `GET /health/model`; it exposes only the selected model
 version and package ID. `GET /health` and `GET /health/db` provide the other
-safe readiness interfaces. W8D4 records live HTTPS smoke on an earlier staging
-revision and an isolated two-digest application rollback rehearsal. The
-current Week 9 immutable candidate still needs its own applicable release
-evidence. Do not run a data-creating probe without explicit operator approval.
+safe readiness interfaces. The [R1-01 evidence](#r1-01-verified-staging-candidate)
+records serving verification for the exact Week 9 candidate. Do not run a
+data-creating probe without explicit operator approval.
 
 Before a deploy that can migrate schema, stop the worker and take recoverable
 backups of PostgreSQL, uploads, and the artifact snapshot. Keep the old image
@@ -170,8 +170,8 @@ state, without explicit human authorization.
 ## W8D4 staging smoke and supervised rollback
 
 Use the [staging smoke client](../../scripts/smoke_staging.py) after an operator
-approves the HTTPS target and one synthetic prediction. The W7 inference probe
-has a separate disposable development and test contract.
+approves the HTTPS target and one prediction per invocation. The W7 inference
+probe has a separate disposable development and test contract.
 
 ### Run the staging smoke
 
@@ -198,13 +198,23 @@ python scripts/smoke_staging.py `
   --allow-staging-test-data `
   --accounts-file "<absolute-protected-accounts-json>" `
   --state-dir "<absolute-fixed-protected-state-directory>" `
-  --evidence-file "<absolute-new-file-outside-repository>"
+  --evidence-file "<absolute-new-receipt-file-in-state-directory>" `
+  --fixture-file "<absolute-path-to-approved-png-outside-repository>" `
+  --fixture-sha256 "<64-hexadecimal-digit-sha256>"
 ```
 
-Create the evidence parent directory before starting and use a fresh evidence
-filename. The client checks service, database, and exact model identity before
-login. It verifies an unauthenticated `401`, binds both logins to the expected
-subjects, and requires empty histories. It submits one synthetic PNG and
+Create the state directory before starting and use a fresh receipt filename.
+Omit both fixture options to submit the generated 64 × 64 probe. Fixture mode
+requires both options and one nonempty PNG of at most 5 MiB and 16,777,216
+pixels. Before any network request or pending reservation, the client checks
+the SHA-256, PNG structure, and pixel decoding within the supervised deadline.
+A correctly hashed PNG with undecodable pixels returns `invalid_fixture_png`
+at `preflight`. Fixture mode sends the original verified bytes and checks the
+verified dimensions in the prediction readback.
+
+The client checks service, database, and exact model identity before login.
+It verifies an unauthenticated `401`, binds both logins to the expected
+subjects, and requires empty histories. It submits one PNG and
 requires `202` with a queued prediction ID. The second account receives the
 same safe `404` for the owner's known prediction and an absent prediction.
 
@@ -219,16 +229,19 @@ and persisted readback with the PostgreSQL deployment record.
 ### Failure reporting and retention
 
 Exit zero requires all smoke stages and a saved receipt. The supervised
-deadline includes child startup, network requests, and polling. On failure,
-preserve the receipt and its safe stage and error code, model identity, run
-ID, known prediction ID, and cleanup status. Treat a timed-out upload as
-potentially committed and reconcile it before attempting another upload.
+deadline includes child startup, fixture preflight, network requests, and
+polling. On failure, preserve the receipt and its safe stage and error code,
+model identity, run ID, known prediction ID, and cleanup status. Treat a
+timed-out upload as potentially committed and reconcile it before attempting
+another upload.
 Recovery decisions remain with the operator.
 
 The runner reserves `w8d4-pending` under the fixed state directory before
 upload. `run.json` binds the run, origin, model identities, and two accounts.
-`prediction.json` records the ID once known. An unresolved reservation blocks
-a new upload. Reuse the same accounts and state directory after reconciliation.
+In fixture mode it also records the normalized fixture SHA-256. The v2 receipt
+joins to the protected record by `run_id`. `prediction.json` records the ID
+once known. An unresolved reservation blocks a new upload. Reuse the same
+accounts and state directory after reconciliation.
 
 Reconcile each run within one business day after terminal settlement. Match
 the protected run to the exact accounts, prediction, and object through
@@ -241,6 +254,41 @@ reservation while work is queued, processing, ambiguous, or awaiting
 disposal. Record partial cleanup and retry by exact identity. Clear the
 reservation after confirmed disposal or proof that the upload created no data.
 [Durable image storage](../decisions/0009-durable-image-storage-boundary.md).
+
+### R1-01 verified staging candidate
+
+On 2026-11-30 (Asia/Tehran), both running staging services were verified
+against source revision `0b88ed7b24c43850cfafb48a90094886e68b21ab` and image
+`ghcr.io/burymewithmykatana/vddai@sha256:5156998477ddc798e4bcea8ebb33329ab10d03ec71321eb185b9d3611da64470`.
+Alembic head was `20260821_04`. The worker started and the staged package
+loaded from the read-only artifact mount. The live check matched the SHA-256
+values for the package manifest, feature bank, threshold artifact, and cached
+ResNet-18 checkpoint. The registry selected
+`mvtec-tile-resnet18-knn-fe64db2228370b2d-dadb8ca7c9b0` and the worker
+persisted package ID `mvtec-tile-resnet18-knn-fe64db2228370b2d`.
+
+| Approved MVTec AD `tile` fixture | Score | Frozen threshold | Decision |
+| --- | ---: | ---: | --- |
+| Normal | 3.116384 | 4.216796 | `normal` |
+| Anomalous | 14.646325 | 4.216796 | `anomalous` |
+
+Each authenticated HTTPS submission returned `202` and completed on the first
+worker attempt. Owner detail, owner history, and PostgreSQL agreed on the
+result and persisted lineage. A second account received the same safe `404`
+for the owner's prediction and an absent prediction. Stored image hashes
+matched the approved fixture hashes. The first run was reconciled before the
+second submission. Postflight confirmed disposal of both test rows and their
+unreferenced objects, retention of the two prior predictions, and the same
+approved API and worker image after the runs.
+
+The operator retains the redacted receipts, checksums, and cleanup evidence
+outside Git. The live summary SHA-256 is
+`b163bb152d041ae008681ab6cc4f8499c74437ac952bcf97447bc5ec64f801eb`.
+Independent review and QA verified the live evidence. The
+[fixture runner re-review](../reviews/2026-11-30-r1-01-staging-fixtures-r2.md)
+records closure of the local PNG decoding finding. The two submissions
+establish the candidate's serving behavior for these fixtures. Staging
+capacity and the other release conditions remain separate gates.
 
 ### Release record and backups
 
