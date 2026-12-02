@@ -20,6 +20,15 @@ class ModelStage(str, Enum):
     PRODUCTION = "production"
 
 
+def serving_environment(environment: str) -> ModelStage:
+    """Resolve configured environments without silently routing unknown values."""
+    if environment == "staging":
+        return ModelStage.STAGING
+    if environment in ("production", "development", "test"):
+        return ModelStage.PRODUCTION
+    raise ValueError("Unknown serving environment")
+
+
 class PromotionAction(str, Enum):
     PROMOTE = "promote"
     ROLLBACK = "rollback"
@@ -44,6 +53,18 @@ def build_model_version(*, package_id: str, package_manifest_sha256: str) -> str
     if len(version) > 100:
         raise ValueError("Derived model version exceeds the registry limit")
     return version
+
+
+def patchcore_package_id(package_manifest_sha256: str) -> str:
+    """Derive the approved public package ID from the full manifest digest."""
+    digest = package_manifest_sha256.removeprefix("sha256:")
+    if (
+        not package_manifest_sha256.startswith("sha256:")
+        or len(digest) != 64
+        or any(character not in "0123456789abcdef" for character in digest)
+    ):
+        raise ValueError("package_manifest_sha256 must be canonical SHA-256")
+    return f"patchcore-{digest}"
 
 
 class CandidateMetrics(BaseModel):
@@ -127,6 +148,22 @@ class ModelCandidate(BaseModel):
         )
         if self.model_version != expected:
             raise ValueError("model_version must match the immutable naming rule")
+        return self
+
+
+class ModelCandidateV2(ModelCandidate):
+    """Versioned registry identity with a code-owned inference family."""
+
+    schema_version: Literal["vddai.model_registry.v2"] = "vddai.model_registry.v2"
+    model_family: Literal["resnet18_knn", "patchcore"]
+
+    @model_validator(mode="after")
+    def validate_patchcore_package_id(self) -> ModelCandidateV2:
+        if (
+            self.model_family == "patchcore"
+            and self.package_id != patchcore_package_id(self.package_manifest_sha256)
+        ):
+            raise ValueError("PatchCore package ID must identify the manifest digest")
         return self
 
 

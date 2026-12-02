@@ -17,6 +17,7 @@ from app.services.image_preprocessing_service import PreprocessedImage
 from app.services.model_package_loader import ModelPackageLoader
 from app.services.quality_monitor import (
     WARNING_SIGNALS,
+    PartitionedQualityWindows,
     QualityReference,
     QualityWindow,
     image_quality,
@@ -121,6 +122,24 @@ def test_window_bounds_and_model_transition(monkeypatch: pytest.MonkeyPatch) -> 
     assert scrape_report(window)["warnings"] == []
 
 
+def test_partitioned_windows_keep_model_scores_and_references_separate() -> None:
+    window = PartitionedQualityWindows(reference())
+    for _ in range(30):
+        window.observe(image(0.25, 0.25, "PNG"), result_for(1))
+        window.observe(image(0.25, 0.25, "PNG"), result_for(10, "fixture-model-v2"))
+    registry = CollectorRegistry()
+    registry.register(window)
+    reports = report_from_scrape(generate_latest(registry).decode("utf-8"))["packages"]
+    by_id = {row["package_id"]: row for row in reports}
+    assert by_id[PACKAGE]["observations"] == 30
+    assert by_id[PACKAGE]["distribution_bins"]["score"]["1"] == 30
+    assert by_id[PACKAGE]["comparison"] == "available"
+    assert by_id["fixture-model-v2"]["observations"] == 30
+    assert by_id["fixture-model-v2"]["distribution_bins"]["score"]["16"] == 30
+    assert by_id["fixture-model-v2"]["comparison"] == "unavailable"
+    assert by_id["fixture-model-v2"]["reference"] is None
+
+
 def test_reference_failure_is_safe(tmp_path: Path) -> None:
     path = tmp_path / "reference.json"
     path.write_text(reference().model_dump_json(), encoding="utf-8")
@@ -131,6 +150,33 @@ def test_reference_failure_is_safe(tmp_path: Path) -> None:
     assert read_quality_reference(tmp_path / "missing") is None
     with pytest.raises(ValueError, match="unavailable"):
         report_from_scrape("unrelated_metric 1\n")
+
+
+def test_each_partition_uses_only_its_own_reference() -> None:
+    second = reference().model_copy(
+        update={"package_id": "fixture-model-v2", "score_p95": 10}
+    )
+    window = PartitionedQualityWindows(reference(), second)
+    for _ in range(30):
+        window.observe(image(0.25, 0.25, "PNG"), result_for(1))
+        window.observe(image(0.25, 0.25, "PNG"), result_for(10, "fixture-model-v2"))
+    registry = CollectorRegistry()
+    registry.register(window)
+    reports = report_from_scrape(generate_latest(registry).decode("utf-8"))["packages"]
+    assert {row["package_id"]: row["comparison"] for row in reports} == {
+        PACKAGE: "available",
+        "fixture-model-v2": "available",
+    }
+    conflicting = reference().model_copy(update={"score_p95": 7.0})
+    ambiguous = PartitionedQualityWindows(reference(), conflicting)
+    for _ in range(30):
+        ambiguous.observe(image(0.25, 0.25, "PNG"), result_for(1))
+    other_registry = CollectorRegistry()
+    other_registry.register(ambiguous)
+    ambiguous_report = report_from_scrape(
+        generate_latest(other_registry).decode("utf-8")
+    )["packages"][0]
+    assert ambiguous_report["comparison"] == "unavailable"
 
 
 def test_frozen_inference_observation_after_latency_boundary(
@@ -261,3 +307,35 @@ def test_reference_rejects_decoded_mode_mismatch(validation_artifacts) -> None:
     Image.new("L", (8, 8), 192).save(data / manifest.records[0].image_path)
     with pytest.raises(ValueError, match="Validation image metadata differs"):
         build_reference(bind_manifest(package, manifest), manifest, data)
+
+
+def test_worker_quality_report_before_observations_and_after_expiry(monkeypatch):
+    from app.services.metrics_service import WorkerMetrics
+
+    now = 0
+    monkeypatch.setattr(quality_monitor.time, "monotonic", lambda: now)
+    worker = WorkerMetrics()
+
+    def snapshot():
+        return generate_latest(worker.registry).decode("utf-8")
+
+    idle = scrape_report(QualityWindow(None))
+    assert report_from_scrape(snapshot()) == idle
+    assert idle["observations"] == 0 and idle["warnings"] is None
+    assert idle["comparison"] == "unavailable" and "package_id" not in idle
+    incomplete = "\n".join(
+        line
+        for line in snapshot().splitlines()
+        if not line.startswith("vddai_quality_window_count ")
+    )
+    with pytest.raises(ValueError, match="unavailable"):
+        report_from_scrape(incomplete)
+    for package in (PACKAGE, "fixture-model-v2"):
+        worker.quality.observe(image(0.25, 0.25, "PNG"), result_for(1, package))
+    reports = report_from_scrape(snapshot())["packages"]
+    assert {r["package_id"]: r["observations"] for r in reports} == {
+        PACKAGE: 1,
+        "fixture-model-v2": 1,
+    }
+    now += 60 * quality_monitor.WINDOW_MINUTES
+    assert report_from_scrape(snapshot()) == idle

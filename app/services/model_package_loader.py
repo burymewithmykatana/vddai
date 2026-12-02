@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 import hashlib
 import json
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Protocol
 from urllib.parse import urlparse
@@ -141,29 +141,27 @@ class ProductionModelPackage:
         return self.lineage.package_id
 
 
-def _sha256_file(path: Path, *, artifact_name: str) -> str:
-    digest = hashlib.sha256()
+def _read_artifact(path: Path, *, artifact_name: str, limit: int) -> bytes:
     try:
-        with path.open("rb") as artifact_file:
-            for chunk in iter(lambda: artifact_file.read(1024 * 1024), b""):
-                digest.update(chunk)
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
     except OSError as exc:
         raise ModelPackageArtifactError(
             f"{artifact_name} is missing or unreadable."
         ) from exc
-    return f"sha256:{digest.hexdigest()}"
+    if len(data) > limit:
+        raise ModelPackageArtifactError(f"{artifact_name} exceeds the supported size.")
+    return data
 
 
-def _load_json_object(path: Path, *, artifact_name: str) -> dict[str, object]:
+def _digest(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _load_json_object(data: bytes, *, artifact_name: str) -> dict[str, object]:
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ModelPackageArtifactError(
-            f"{artifact_name} is missing or unreadable."
-        ) from exc
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ModelPackageArtifactError(
             f"{artifact_name} contains malformed JSON."
         ) from exc
@@ -223,10 +221,10 @@ def _load_cached_resnet18_extractor(device: str) -> ResNet18FeatureExtractor:
         )
 
     expected_hash_prefix = Path(filename).stem.rsplit("-", maxsplit=1)[-1]
-    checkpoint_sha256 = _sha256_file(
-        checkpoint,
-        artifact_name="Frozen ResNet-18 weights",
-    ).removeprefix("sha256:")
+    weights_bytes = _read_artifact(
+        checkpoint, artifact_name="Frozen ResNet-18 weights", limit=50_000_000
+    )
+    checkpoint_sha256 = hashlib.sha256(weights_bytes).hexdigest()
     if len(expected_hash_prefix) < 8 or not checkpoint_sha256.startswith(
         expected_hash_prefix
     ):
@@ -236,7 +234,7 @@ def _load_cached_resnet18_extractor(device: str) -> ResNet18FeatureExtractor:
 
     try:
         state_dict = torch.load(
-            checkpoint,
+            BytesIO(weights_bytes),
             map_location="cpu",
             weights_only=True,
         )
@@ -262,31 +260,47 @@ class ModelPackageLoader:
         package_manifest_path: Path,
         feature_bank_dir: Path,
         device: str = "cpu",
+        expected_manifest_sha256: str | None = None,
         extractor_factory: ExtractorFactory | None = None,
     ) -> None:
         self.package_manifest_path = package_manifest_path.resolve()
         self.package_root = self.package_manifest_path.parent
         self.feature_bank_dir = feature_bank_dir.resolve()
+        self.expected_manifest_sha256 = expected_manifest_sha256
         self.device = device
         self.extractor_factory = extractor_factory or (_load_cached_resnet18_extractor)
 
     def load(self) -> ProductionModelPackage:
-        manifest = _load_json_object(
+        manifest_bytes = _read_artifact(
             self.package_manifest_path,
             artifact_name="Package run manifest",
+            limit=16_000_000,
         )
-        threshold_path, promoted_threshold_sha256 = self._validate_manifest(manifest)
+        if (
+            self.expected_manifest_sha256 is not None
+            and _digest(manifest_bytes) != self.expected_manifest_sha256
+        ):
+            raise ModelPackageChecksumError(
+                "Package run manifest checksum does not match the selection."
+            )
+        manifest = _load_json_object(
+            manifest_bytes, artifact_name="Package run manifest"
+        )
+        threshold_bytes, promoted_threshold_sha256 = self._validate_manifest(manifest)
         threshold_artifact = _load_json_object(
-            threshold_path,
-            artifact_name="Threshold artifact",
+            threshold_bytes, artifact_name="Threshold artifact"
         )
-        feature_bank_metadata = _load_json_object(
+        metadata = _read_artifact(
             self.feature_bank_dir / METADATA_FILENAME,
             artifact_name="Feature-bank metadata",
+            limit=16_000_000,
+        )
+        feature_bank_metadata = _load_json_object(
+            metadata, artifact_name="Feature-bank metadata"
         )
 
         (
-            features_path,
+            features,
             features_sha256,
             feature_bank_path,
             sample_count,
@@ -310,7 +324,7 @@ class ModelPackageLoader:
                 "Configured scorer k exceeds the feature-bank size."
             )
         try:
-            scorer = NearestNeighborAnomalyScorer(k=scorer_k).load(features_path)
+            scorer = NearestNeighborAnomalyScorer(k=scorer_k).fit(features)
         except AnomalyScoringError as exc:
             raise ModelPackageInitializationError(
                 "Feature bank cannot initialize the configured scorer."
@@ -347,7 +361,7 @@ class ModelPackageLoader:
     def _validate_manifest(
         self,
         manifest: dict[str, object],
-    ) -> tuple[Path, str]:
+    ) -> tuple[bytes, str]:
         if (
             manifest.get("schema_version") != EVALUATION_SCHEMA_VERSION
             or manifest.get("code_version") != EVALUATION_CODE_VERSION
@@ -399,20 +413,22 @@ class ModelPackageLoader:
             artifact_name="Promoted threshold artifact",
         )
         expected_sha256 = threshold_file.get("sha256")
-        actual_sha256 = _sha256_file(
+        threshold_bytes = _read_artifact(
             threshold_path,
             artifact_name="Promoted threshold artifact",
+            limit=16_000_000,
         )
+        actual_sha256 = _digest(threshold_bytes)
         if not isinstance(expected_sha256, str) or actual_sha256 != expected_sha256:
             raise ModelPackageChecksumError(
                 "Promoted threshold artifact checksum does not match the run manifest."
             )
-        return threshold_path, actual_sha256
+        return threshold_bytes, actual_sha256
 
     def _validate_feature_bank(
         self,
         metadata: dict[str, object],
-    ) -> tuple[Path, str, str, int]:
+    ) -> tuple[np.ndarray, str, str, int]:
         if (
             metadata.get("schema_version") != FEATURE_BANK_SCHEMA_VERSION
             or metadata.get("code_version") != FEATURE_BANK_CODE_VERSION
@@ -468,10 +484,12 @@ class ModelPackageLoader:
             artifact_name="Feature-bank archive",
         )
         expected_checksum = feature_file.get("sha256")
-        actual_checksum = _sha256_file(
+        archive_bytes = _read_artifact(
             features_path,
             artifact_name="Feature-bank archive",
+            limit=256_000_000,
         )
+        actual_checksum = _digest(archive_bytes)
         if (
             not isinstance(expected_checksum, str)
             or actual_checksum != expected_checksum
@@ -480,13 +498,13 @@ class ModelPackageLoader:
                 "Feature-bank archive checksum does not match metadata."
             )
 
-        self._validate_feature_archive(
-            features_path=features_path,
+        features = self._validate_feature_archive(
+            archive_bytes=archive_bytes,
             sample_count=sample_count,
             dataset_version=dataset_version,
         )
         return (
-            features_path,
+            features,
             actual_checksum,
             str(feature_file["path"]),
             sample_count,
@@ -495,10 +513,10 @@ class ModelPackageLoader:
     @staticmethod
     def _validate_feature_archive(
         *,
-        features_path: Path,
+        archive_bytes: bytes,
         sample_count: int,
         dataset_version: str,
-    ) -> None:
+    ) -> np.ndarray:
         required_arrays = {
             "features",
             "sample_ids",
@@ -507,7 +525,7 @@ class ModelPackageLoader:
             "dataset_versions",
         }
         try:
-            with np.load(features_path, allow_pickle=False) as archive:
+            with np.load(BytesIO(archive_bytes), allow_pickle=False) as archive:
                 if not required_arrays.issubset(archive.files):
                     raise ModelPackageCompatibilityError(
                         "Feature-bank archive lineage arrays are incomplete."
@@ -549,6 +567,8 @@ class ModelPackageLoader:
             raise ModelPackageCompatibilityError(
                 "Feature-bank dataset versions do not match metadata."
             )
+
+        return features
 
     def _validate_cross_artifact_contract(
         self,
@@ -765,15 +785,15 @@ class ModelPackageLoader:
         return threshold, scorer_k, lineage
 
 
-@lru_cache(maxsize=2)
 def load_promoted_model_package(
     selection: "PromotedModelSelection",
 ) -> ProductionModelPackage:
-    """Load and cache a package by its immutable promoted selection."""
+    """Load and validate a package by its immutable registry selection."""
     package = ModelPackageLoader(
         package_manifest_path=selection.package_manifest_path,
         feature_bank_dir=selection.feature_bank_dir,
         device=settings.MODEL_DEVICE,
+        expected_manifest_sha256=selection.package_manifest_sha256,
     ).load()
     from app.services.promoted_model_resolver import validate_selected_package
 
@@ -793,14 +813,22 @@ def resolve_production_model_selection() -> "PromotedModelSelection":
 
 def get_production_model_package() -> ProductionModelPackage:
     """Resolve the active version and reuse its already-loaded package."""
-    return load_promoted_model_package(resolve_production_model_selection())
+    from app.services.anomaly_inference_service import (
+        _get_anomaly_inference_service_for_selection,
+    )
+
+    return _get_anomaly_inference_service_for_selection(
+        resolve_production_model_selection()
+    ).package
 
 
 def reset_model_package_cache_for_tests() -> None:
     """Clear process package state only in the test environment."""
     if settings.ENVIRONMENT != "test":
         raise RuntimeError("Model-package cache reset is restricted to tests.")
-    load_promoted_model_package.cache_clear()
+    from app.services.anomaly_inference_service import _clear_inference_cache
+
+    _clear_inference_cache()
 
 
 from typing import TYPE_CHECKING

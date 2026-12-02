@@ -38,6 +38,7 @@ LABEL org.opencontainers.image.source="${SOURCE_REPOSITORY}" \
       org.opencontainers.image.version="${IMAGE_VERSION}"
 
 COPY --from=builder /opt/venv /opt/venv
+COPY scripts/registry_maintenance.py ./scripts/registry_maintenance.py
 COPY app ./app
 COPY ml ./ml
 COPY alembic ./alembic

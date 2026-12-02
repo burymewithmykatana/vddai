@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import time
-from functools import lru_cache
+from collections import OrderedDict
 from pathlib import Path
+from threading import Lock
 
 import torch
 
@@ -25,7 +26,10 @@ from app.services.model_package_loader import (
     load_promoted_model_package,
     resolve_production_model_selection,
 )
-from app.services.promoted_model_resolver import PromotedModelSelection
+from app.services.promoted_model_resolver import (
+    PinnedModelSelection,
+    PromotedModelSelection,
+)
 from app.services.quality_monitor import quality_observer
 
 
@@ -88,11 +92,69 @@ class AnomalyInferenceService:
         return result
 
 
-@lru_cache(maxsize=2)
+_inference_cache: OrderedDict[tuple[str, str, str], object] = OrderedDict()
+_inference_cache_lock = Lock()
+
+
+def _clear_inference_cache() -> None:
+    with _inference_cache_lock:
+        _inference_cache.clear()
+
+
+def _cache_service(key: tuple[str, str, str], factory):
+    with _inference_cache_lock:
+        service = _inference_cache.get(key)
+        if service is not None:
+            _inference_cache.move_to_end(key)
+            return service
+        # Do not evict a usable entry until the new package fully validates.
+        service = factory()
+        if len(_inference_cache) == 2:
+            _inference_cache.popitem(last=False)
+        _inference_cache[key] = service
+        return service
+
+
 def _get_anomaly_inference_service_for_selection(
     selection: PromotedModelSelection,
 ) -> AnomalyInferenceService:
-    return AnomalyInferenceService(package=load_promoted_model_package(selection))
+    key = (
+        selection.model_version,
+        selection.package_id,
+        selection.package_manifest_sha256,
+    )
+    return _cache_service(
+        key,
+        lambda: AnomalyInferenceService(package=load_promoted_model_package(selection)),
+    )
+
+
+def get_pinned_inference_service(
+    selection: PinnedModelSelection, *, repository_root: Path
+):
+    key = (
+        selection.model_version,
+        selection.package_id,
+        selection.package_manifest_sha256,
+    )
+
+    def load():
+        if selection.candidate.model_family == "resnet18_knn":
+            baseline = PromotedModelSelection.from_candidate(
+                selection.candidate, repository_root=repository_root
+            )
+            return AnomalyInferenceService(
+                package=load_promoted_model_package(baseline)
+            )
+        if selection.candidate.model_family == "patchcore":
+            from app.services.patchcore_inference_service import (
+                PatchCoreInferenceService,
+            )
+
+            return PatchCoreInferenceService(selection, repository_root=repository_root)
+        raise ModelPackageCompatibilityError("Unsupported model family.")
+
+    return _cache_service(key, load)
 
 
 def get_anomaly_inference_service() -> AnomalyInferenceService:
@@ -108,4 +170,4 @@ def reset_anomaly_inference_service_cache_for_tests() -> None:
 
     if settings.ENVIRONMENT != "test":
         raise RuntimeError("Inference-service cache reset is restricted to tests.")
-    _get_anomaly_inference_service_for_selection.cache_clear()
+    _clear_inference_cache()

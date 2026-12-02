@@ -123,6 +123,10 @@ def _queue_prediction(
     user_id: int,
     image_object_key: str,
 ) -> Prediction:
+    selection = PromotedModelResolver(
+        Path(settings.MODEL_REGISTRY_PATH),
+        repository_root=Path(settings.MODEL_ARTIFACT_ROOT),
+    ).resolve_for_admission(ModelStage.PRODUCTION)
     prediction = Prediction(
         user_id=user_id,
         image_object_key=image_object_key,
@@ -130,6 +134,9 @@ def _queue_prediction(
         image_width=16,
         image_height=16,
         status=PredictionStatus.QUEUED.value,
+        selected_model_version=selection.model_version,
+        selected_package_id=selection.package_id,
+        selected_package_manifest_sha256=selection.package_manifest_sha256,
     )
     db.add(prediction)
     db.commit()
@@ -161,6 +168,25 @@ def test_health_model_exposes_identity_without_internal_paths(
     registry.register_candidate(candidate)
     _promote(registry, candidate, package, ModelStage.STAGING)
     _promote(registry, candidate, package, ModelStage.PRODUCTION)
+    from sqlalchemy import create_engine
+    from app.models.prediction_admission import PredictionAdmissionControl
+    from app.services.registry_v2_migration import migrate_registry_v2
+
+    migration_engine = create_engine("sqlite://")
+    Base.metadata.create_all(migration_engine)
+    with Session(migration_engine) as migration_db:
+        migration_db.add(PredictionAdmissionControl(id=1, maintenance_paused=True))
+        migration_db.commit()
+        migrate_registry_v2(
+            migration_db,
+            registry_path=registry.database_path,
+            backup_path=tmp_path / "backup.db",
+            repository_root=tmp_path,
+            actor="fixture",
+            package_validator=lambda _: package,
+        )
+        migration_db.commit()
+    migration_engine.dispose()
     monkeypatch.setattr(settings, "MODEL_REGISTRY_PATH", str(registry.database_path))
     monkeypatch.setattr(settings, "MODEL_ARTIFACT_ROOT", str(tmp_path))
 
@@ -214,6 +240,26 @@ def test_worker_follows_promotion_and_rollback_without_restart(
     registry.register_candidate(candidate_b)
     _promote(registry, candidate_a, package_a, ModelStage.STAGING)
     _promote(registry, candidate_a, package_a, ModelStage.PRODUCTION)
+    from app.models.prediction_admission import PredictionAdmissionControl
+    from app.services.registry_v2 import RegistryV2
+    from app.services.registry_v2_migration import migrate_registry_v2
+
+    db.add(PredictionAdmissionControl(id=1, maintenance_paused=True))
+    db.commit()
+    packages = {
+        candidate_a.model_version: package_a,
+        candidate_b.model_version: package_b,
+    }
+    migrate_registry_v2(
+        db,
+        registry_path=registry.database_path,
+        backup_path=tmp_path / "backup.db",
+        repository_root=tmp_path,
+        actor="fixture",
+        package_validator=lambda c: packages[c.model_version],
+    )
+    db.commit()
+    v2 = RegistryV2(registry.database_path, repository_root=tmp_path)
     monkeypatch.setattr(settings, "MODEL_REGISTRY_PATH", str(registry.database_path))
     monkeypatch.setattr(settings, "MODEL_ARTIFACT_ROOT", str(tmp_path))
     monkeypatch.setattr(
@@ -254,8 +300,26 @@ def test_worker_follows_promotion_and_rollback_without_restart(
         db.expire_all()
         assert db.get(Prediction, first.id).model_version == candidate_a.package_id
 
-        _promote(registry, candidate_b, package_b, ModelStage.STAGING)
-        _promote(registry, candidate_b, package_b, ModelStage.PRODUCTION)
+        for stage in (ModelStage.STAGING, ModelStage.PRODUCTION):
+            v2.approve(
+                db,
+                environment=stage,
+                model_version=candidate_b.model_version,
+                actor="fixture",
+                reason="test",
+                criteria=CRITERIA,
+                smoke_image=image_path.read_bytes(),
+            )
+        v2.set_default(
+            db,
+            environment=ModelStage.PRODUCTION,
+            model_version=candidate_b.model_version,
+            actor="fixture",
+            reason="test",
+            criteria=CRITERIA,
+            smoke_image=image_path.read_bytes(),
+        )
+        db.commit()
         second = _queue_prediction(
             db,
             user_id=user.id,
@@ -265,18 +329,17 @@ def test_worker_follows_promotion_and_rollback_without_restart(
         db.expire_all()
         assert db.get(Prediction, second.id).model_version == candidate_b.package_id
 
-        registry.rollback(
+        v2.set_default(
+            db,
             environment=ModelStage.PRODUCTION,
-            requested_by="release-owner@example.test",
+            model_version=candidate_a.model_version,
+            actor="release-owner@example.test",
             reason="Integration test rollback",
             criteria=CRITERIA,
-            package_validator=lambda candidate: (
-                package_a
-                if candidate.model_version == candidate_a.model_version
-                else package_b
-            ),
-            smoke_inference=_smoke,
+            smoke_image=image_path.read_bytes(),
+            rollback=True,
         )
+        db.commit()
         third = _queue_prediction(
             db,
             user_id=user.id,

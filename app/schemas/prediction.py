@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.contracts.inference import (
     InferencePackageLineage,
+    PatchCoreInferencePackageLineage,
     PredictionFailureCode,
     PredictionLabel,
     classify_anomaly_score,
@@ -36,7 +37,7 @@ class PredictionRead(BaseModel):
     )
     anomaly_score: float | None = Field(
         description=(
-            "Exact Euclidean anomaly distance; higher is more anomalous. "
+            "Image-level anomaly score; higher is more anomalous. "
             "This is not a probability."
         )
     )
@@ -46,8 +47,11 @@ class PredictionRead(BaseModel):
     model_version: str | None = Field(
         description="Stable identifier of the complete frozen inference package."
     )
-    model_lineage: InferencePackageLineage | None = Field(
-        description="Versioned public-safe package lineage."
+    model_lineage: InferencePackageLineage | PatchCoreInferencePackageLineage | None = (
+        Field(
+            description="Versioned public-safe package lineage.",
+            discriminator="schema_version",
+        )
     )
     latency_ms: int | None = Field(
         default=None,

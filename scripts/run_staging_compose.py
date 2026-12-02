@@ -57,24 +57,34 @@ _REQUIRED_SETTINGS = {
     "MODEL_REGISTRY_PATH",
     "MODEL_ARTIFACT_ROOT",
 }
-_ALLOWED_SETTINGS = _REQUIRED_SETTINGS | {
-    "PROJECT_NAME",
-    "JWT_EXPIRE_MINUTES",
-    "MAX_IMAGE_SIZE_MB",
-    "MAX_IMAGE_PIXELS",
-    "PREDICTION_RATE_LIMIT_REQUESTS",
-    "PREDICTION_RATE_LIMIT_WINDOW_SECONDS",
-    "PREDICTION_USER_OUTSTANDING_LIMIT",
-    "PREDICTION_GLOBAL_OUTSTANDING_LIMIT",
-    "PREDICTION_CAPACITY_RETRY_AFTER_SECONDS",
-    "MODEL_IMAGE_WIDTH",
-    "MODEL_IMAGE_HEIGHT",
-    "MODEL_DEVICE",
-    "WORKER_POLL_INTERVAL_SECONDS",
-    "WORKER_MAX_ATTEMPTS",
-    "WORKER_RETRY_DELAY_SECONDS",
-    "WORKER_ATTEMPT_LEASE_SECONDS",
-}
+_REFERENCE_SETTINGS = (
+    "METRICS_QUALITY_REFERENCE_FILE",
+    "METRICS_QUALITY_REFERENCE_FILE_2",
+)
+_MONITORING = PurePosixPath("/app/artifacts/evaluations/monitoring")
+_ALLOWED_SETTINGS = (
+    _REQUIRED_SETTINGS
+    | set(_REFERENCE_SETTINGS)
+    | {
+        "PROJECT_NAME",
+        "METRICS_ENABLED",
+        "JWT_EXPIRE_MINUTES",
+        "MAX_IMAGE_SIZE_MB",
+        "MAX_IMAGE_PIXELS",
+        "PREDICTION_RATE_LIMIT_REQUESTS",
+        "PREDICTION_RATE_LIMIT_WINDOW_SECONDS",
+        "PREDICTION_USER_OUTSTANDING_LIMIT",
+        "PREDICTION_GLOBAL_OUTSTANDING_LIMIT",
+        "PREDICTION_CAPACITY_RETRY_AFTER_SECONDS",
+        "MODEL_IMAGE_WIDTH",
+        "MODEL_IMAGE_HEIGHT",
+        "MODEL_DEVICE",
+        "WORKER_POLL_INTERVAL_SECONDS",
+        "WORKER_MAX_ATTEMPTS",
+        "WORKER_RETRY_DELAY_SECONDS",
+        "WORKER_ATTEMPT_LEASE_SECONDS",
+    }
+)
 
 
 class StagingComposeValidationError(ValueError):
@@ -168,6 +178,8 @@ def validate_staging_settings(values: Mapping[str, str]) -> None:
         raise StagingComposeValidationError(
             "Staging environment file is missing required settings."
         )
+    if values.get("METRICS_ENABLED", "false") not in {"true", "false"}:
+        raise StagingComposeValidationError("METRICS_ENABLED must be true or false.")
     if values["ENVIRONMENT"] != "staging":
         raise StagingComposeValidationError("ENVIRONMENT must be exactly staging.")
     if values["JWT_SECRET_KEY"] == "change-this-secret" or values[
@@ -227,6 +239,45 @@ def validate_staging_settings(values: Mapping[str, str]) -> None:
         )
 
 
+def _validated_registry_mount(artifacts: Path, settings: Mapping[str, str]) -> Path:
+    try:
+        root = artifacts.resolve(strict=True)
+        registry = root / "registry"
+        if registry.resolve(strict=True) != registry or not registry.is_dir():
+            raise ValueError
+        # SQLite opens companion files alongside the database. Never mount a
+        # directory containing links that resolve outside the writable boundary.
+        for directory, subdirs, files in os.walk(registry, onerror=_raise_walk_error):
+            for name in (*subdirs, *files):
+                item = Path(directory, name)
+                if item.resolve(strict=True) != item:
+                    raise ValueError
+        for key in _REFERENCE_SETTINGS:
+            if key not in settings:
+                continue
+            value = settings[key]
+            path = PurePosixPath(value)
+            if (
+                path.as_posix() != value
+                or not path.is_relative_to(_MONITORING)
+                or ".." in path.parts
+                or path.suffix != ".json"
+            ):
+                raise ValueError
+            reference = root.joinpath(*path.relative_to("/app/artifacts").parts)
+            if reference.resolve(strict=True) != reference or not reference.is_file():
+                raise ValueError
+        return registry
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise StagingComposeValidationError(
+            "Registry or monitoring path is missing or unsafe."
+        ) from exc
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def staging_fqdn_from_environment(environ: Mapping[str, str] | None = None) -> str:
     effective_environ = os.environ if environ is None else environ
     fqdn = effective_environ.get(STAGING_FQDN_ENVIRONMENT_VARIABLE, "")
@@ -248,6 +299,7 @@ def staging_compose_document(
     redis_image: str,
     caddy_image: str,
 ) -> dict[str, Any]:
+    registry = _validated_registry_mount(Path(artifacts_path), settings)
     artifact_mount = f"{artifacts_path}:/app/artifacts:ro"
     caddyfile = Path(__file__).resolve().parents[1] / "deploy" / "staging" / "Caddyfile"
     return {
@@ -287,6 +339,29 @@ def staging_compose_document(
                 "command": ["python", "-m", "app.workers.prediction_worker"],
                 "volumes": ["vddai_uploads:/app/uploads", artifact_mount],
                 "depends_on": {"api": {"condition": "service_healthy"}},
+            },
+            "maintenance": {
+                "image": application_image,
+                "profiles": ["maintenance"],
+                "entrypoint": ["python", "-m"],
+                "command": ["scripts.registry_maintenance", "--help"],
+                "env_file": [str(environment_file)],
+                "environment": {"TORCH_HOME": "/app/artifacts/weights"},
+                "read_only": True,
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"],
+                "tmpfs": ["/tmp:rw,nosuid,nodev"],
+                "restart": "no",
+                "volumes": [
+                    artifact_mount,
+                    {
+                        "type": "bind",
+                        "source": registry.as_posix(),
+                        "target": "/app/artifacts/registry",
+                        "bind": {"create_host_path": False},
+                    },
+                ],
+                "depends_on": {"postgres": {"condition": "service_healthy"}},
             },
             "postgres": {
                 "image": postgres_image,

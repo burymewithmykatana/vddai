@@ -1,5 +1,6 @@
 import os
 import threading
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -16,10 +17,12 @@ from app.services.image_storage_service import StoredImage
 from app.services.prediction_admission_service import (
     PredictionAdmissionPolicy,
     PredictionAdmissionService,
+    PredictionAdmissionUnavailableError,
     PredictionGlobalCapacityExceededError,
     PredictionRequestRateExceededError,
     PredictionUserOutstandingExceededError,
 )
+from app.services.registry_maintenance import pause_admission
 
 POSTGRES_TEST_URL = os.environ.get("VDDAI_TEST_POSTGRES_DATABASE_URL")
 
@@ -31,6 +34,18 @@ pytestmark = [
         reason="VDDAI_TEST_POSTGRES_DATABASE_URL is not configured.",
     ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def selected_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "app.services.prediction_admission_service.PromotedModelResolver.resolve_for_admission",
+        lambda *args: SimpleNamespace(
+            model_version="fixture-model-v1",
+            package_id="fixture-package-v1",
+            package_manifest_sha256="sha256:" + "a" * 64,
+        ),
+    )
 
 
 @pytest.fixture
@@ -75,6 +90,72 @@ def _create_users(
         db.add_all(users)
         db.commit()
         return [user.id for user in users]
+
+
+def test_postgres_pause_waits_for_inflight_admission(
+    postgres_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_factory = sessionmaker(bind=postgres_engine)
+    user_id = _create_users(session_factory, 1)[0]
+    entered, release, paused = threading.Event(), threading.Event(), threading.Event()
+    errors: list[BaseException] = []
+
+    def resolve(*args):
+        entered.set()
+        if not release.wait(timeout=10):
+            raise TimeoutError("Admission resolver did not receive test release")
+        return SimpleNamespace(
+            model_version="fixture-model-v1",
+            package_id="fixture-package-v1",
+            package_manifest_sha256="sha256:" + "a" * 64,
+        )
+
+    monkeypatch.setattr(
+        "app.services.prediction_admission_service.PromotedModelResolver.resolve_for_admission",
+        resolve,
+    )
+
+    def admit():
+        try:
+            with session_factory() as db:
+                PredictionAdmissionService().admit_prediction(
+                    db,
+                    user_id=user_id,
+                    stored_image=StoredImage("predictions/one.png", "PNG", 16, 16),
+                )
+                db.commit()
+        except BaseException as exc:
+            errors.append(exc)
+
+    def pause():
+        try:
+            with session_factory() as db:
+                pause_admission(db, reason="registry_maintenance")
+                paused.set()
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=admit)
+    second = threading.Thread(target=pause)
+    first.start()
+    assert entered.wait(timeout=10)
+    second.start()
+    try:
+        assert not paused.wait(timeout=0.2)
+    finally:
+        release.set()
+        first.join(timeout=10)
+        second.join(timeout=10)
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors and paused.is_set()
+    with session_factory() as db:
+        assert db.query(Prediction).count() == 1
+        with pytest.raises(PredictionAdmissionUnavailableError):
+            PredictionAdmissionService().admit_prediction(
+                db,
+                user_id=user_id,
+                stored_image=StoredImage("predictions/two.png", "PNG", 16, 16),
+            )
 
 
 def _policy(*, user_limit: int, global_limit: int) -> PredictionAdmissionPolicy:

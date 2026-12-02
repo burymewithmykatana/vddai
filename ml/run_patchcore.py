@@ -264,7 +264,7 @@ def freeze(args: argparse.Namespace, manifest: DatasetManifest, basis: Basis) ->
     fit_path = member(args.fit, FIT_FILE)
     validation_path = member(args.validation, VALIDATION_FILE)
     validation = read_record(validation_path, Validation)
-    validate_calibration_inputs(validation, fit, fit_path)
+    validate_calibration_inputs(validation, fit, sha256_file(fit_path))
     expect_inputs(
         [row.sample for row in validation.scores], split_records(manifest, "validation")
     )

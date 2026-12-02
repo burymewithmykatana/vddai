@@ -64,11 +64,57 @@ def auth_headers(test_user: User) -> dict[str, str]:
 
 
 @pytest.fixture(autouse=True)
-def reset_database():
+def reset_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Give every test a clean database."""
 
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
+
+    from app.contracts.model_registry import ModelStage
+    from app.models.prediction_admission import PredictionAdmissionControl
+    from app.services.model_registry import ModelRegistry
+    from app.services.registry_v2_migration import migrate_registry_v2
+    from app.tests.test_model_registry import (
+        CRITERIA,
+        _candidate,
+        _load_package,
+        _smoke,
+    )
+
+    fixture = write_package_fixture(tmp_path / "admission-package")
+    package = _load_package(fixture)
+    candidate = _candidate(tmp_path, fixture, package, run_id="admission-test")
+    registry = ModelRegistry(
+        tmp_path / "admission-registry.db", repository_root=tmp_path
+    )
+    registry.register_candidate(candidate)
+    for stage in (ModelStage.STAGING, ModelStage.PRODUCTION):
+        registry.promote(
+            candidate.model_version,
+            environment=stage,
+            requested_by="fixture",
+            reason="test",
+            criteria=CRITERIA,
+            package_validator=lambda _: package,
+            smoke_inference=_smoke,
+        )
+    with SessionLocal() as session:
+        session.add(PredictionAdmissionControl(id=1, maintenance_paused=True))
+        session.commit()
+        migrate_registry_v2(
+            session,
+            registry_path=registry.database_path,
+            backup_path=tmp_path / "backup.db",
+            repository_root=tmp_path,
+            actor="fixture",
+            package_validator=lambda _: package,
+        )
+        session.commit()
+        session.get(PredictionAdmissionControl, 1).maintenance_paused = False
+        session.commit()
+    monkeypatch.setattr(settings, "MODEL_REGISTRY_PATH", str(registry.database_path))
+    monkeypatch.setattr(settings, "MODEL_ARTIFACT_ROOT", str(tmp_path))
+    reset_anomaly_inference_service_cache_for_tests()
 
     yield
 
@@ -121,7 +167,16 @@ def test_user(db: Session) -> User:
     return user
 
 
-def create_queued_prediction(db: Session, user_id: int) -> Prediction:
+def create_queued_prediction(
+    db: Session, user_id: int, *, package_id: str | None = None
+) -> Prediction:
+    from app.contracts.model_registry import ModelStage
+    from app.services.promoted_model_resolver import PromotedModelResolver
+
+    selection = PromotedModelResolver(
+        Path(settings.MODEL_REGISTRY_PATH),
+        repository_root=Path(settings.MODEL_ARTIFACT_ROOT),
+    ).resolve_for_admission(ModelStage.PRODUCTION)
     prediction = Prediction(
         user_id=user_id,
         image_object_key="predictions/test_image_001.jpg",
@@ -129,6 +184,11 @@ def create_queued_prediction(db: Session, user_id: int) -> Prediction:
         image_width=16,
         image_height=16,
         status=PredictionStatus.QUEUED.value,
+        selected_model_version=(
+            f"{package_id}-fixture" if package_id else selection.model_version
+        ),
+        selected_package_id=package_id or selection.package_id,
+        selected_package_manifest_sha256=selection.package_manifest_sha256,
     )
 
     db.add(prediction)
@@ -680,7 +740,9 @@ def test_worker_completes_queued_prediction(
     test_user: User,
     worker_storage: "StubImageStorage",
 ):
-    prediction = create_queued_prediction(db, test_user.id)
+    prediction = create_queued_prediction(
+        db, test_user.id, package_id="package-test-v1"
+    )
 
     class DeterministicInferenceService:
         def predict(self, image_contents: bytes) -> AnomalyInferenceResult:
@@ -924,8 +986,12 @@ def test_result_commit_failure_schedules_retry_and_session_processes_next_job(
     monkeypatch: pytest.MonkeyPatch,
     worker_storage: "StubImageStorage",
 ) -> None:
-    first = create_queued_prediction(db, test_user.id)
-    second = create_queued_prediction(db, test_user.id)
+    first = create_queued_prediction(
+        db, test_user.id, package_id="package-transaction-v1"
+    )
+    second = create_queued_prediction(
+        db, test_user.id, package_id="package-transaction-v1"
+    )
 
     class DeterministicInferenceService:
         def predict(self, image_contents: bytes) -> AnomalyInferenceResult:
@@ -1266,6 +1332,12 @@ def test_unavailable_production_package_becomes_safe_failed_result(
         monkeypatch,
         tmp_path / "objects",
     )
+    queued_response = client.post(
+        "/predictions",
+        headers=auth_headers,
+        files=image_upload(),
+    )
+    prediction_id = queued_response.json()["prediction_id"]
     monkeypatch.setattr(
         settings,
         "MODEL_REGISTRY_PATH",
@@ -1274,13 +1346,6 @@ def test_unavailable_production_package_becomes_safe_failed_result(
     monkeypatch.setattr(settings, "MODEL_ARTIFACT_ROOT", str(tmp_path))
     reset_anomaly_inference_service_cache_for_tests()
     reset_model_package_cache_for_tests()
-
-    queued_response = client.post(
-        "/predictions",
-        headers=auth_headers,
-        files=image_upload(),
-    )
-    prediction_id = queued_response.json()["prediction_id"]
 
     try:
         assert process_next_prediction(db) is False
@@ -1794,3 +1859,111 @@ def test_create_prediction_accepts_png_image(
     assert prediction is not None
     assert prediction.image_object_key.endswith(".png")
     assert object_store.read(prediction.image_object_key) == png_contents
+
+
+def test_unknown_and_unapproved_models_share_safe_404_and_cleanup(
+    client: TestClient,
+    db: Session,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from app.contracts.model_registry import ModelCandidateV2
+    from app.models.prediction_admission import PredictionAdmissionControl
+    from app.services.registry_v2 import RegistryV2
+    from app.tests.test_model_registry import _candidate, _load_package
+
+    fixture = write_package_fixture(tmp_path / "unapproved", threshold=3.0)
+    package = _load_package(fixture)
+    original = _candidate(tmp_path, fixture, package, run_id="unapproved")
+    candidate = ModelCandidateV2.model_validate(
+        {
+            **original.model_dump(),
+            "schema_version": "vddai.model_registry.v2",
+            "model_family": "resnet18_knn",
+        }
+    )
+    control = db.get(PredictionAdmissionControl, 1)
+    control.maintenance_paused = True
+    db.commit()
+    RegistryV2(Path(settings.MODEL_REGISTRY_PATH), repository_root=tmp_path).register(
+        db, candidate
+    )
+    db.commit()
+    control.maintenance_paused = False
+    db.commit()
+    object_store = configure_local_image_storage(monkeypatch, tmp_path / "objects")
+    responses = [
+        client.post(
+            "/predictions",
+            headers=auth_headers,
+            files=image_upload(),
+            data={"model_version": version},
+        )
+        for version in ("unknown-model-version", candidate.model_version, "", "   ")
+    ]
+    assert all(response.status_code == 404 for response in responses)
+    assert all(
+        response.json() == {"detail": "Model version not found."}
+        for response in responses
+    )
+    assert db.query(Prediction).count() == 0
+    assert not any(path.is_file() for path in object_store.root_directory.rglob("*"))
+
+
+@pytest.mark.parametrize(
+    "selectors",
+    [
+        [(None, "version"), (None, "version")],
+        [("selector.txt", b"version", "text/plain")],
+    ],
+)
+def test_invalid_multipart_selector_consumes_rate_slot_and_cleans_upload(
+    client, db, auth_headers, monkeypatch, tmp_path, selectors
+):
+    store = configure_local_image_storage(monkeypatch, tmp_path / "objects")
+    monkeypatch.setattr(settings, "PREDICTION_RATE_LIMIT_REQUESTS", 1)
+    files = list(image_upload().items())
+    files.extend(("model_version", value) for value in selectors)
+    rejected = client.post("/predictions", headers=auth_headers, files=files)
+    assert rejected.status_code == 404
+    assert rejected.json() == {"detail": "Model version not found."}
+    assert db.query(Prediction).count() == 0
+    assert not any(path.is_file() for path in store.root_directory.rglob("*"))
+
+    limited = client.post("/predictions", headers=auth_headers, files=image_upload())
+    assert limited.status_code == 429
+
+
+def test_omitted_and_approved_multipart_selectors_pin_exact_identity(
+    client, db, auth_headers, monkeypatch, tmp_path
+):
+    from app.contracts.model_registry import ModelStage
+    from app.services.promoted_model_resolver import PromotedModelResolver
+
+    configure_local_image_storage(monkeypatch, tmp_path / "objects")
+    selected = PromotedModelResolver(
+        Path(settings.MODEL_REGISTRY_PATH),
+        repository_root=Path(settings.MODEL_ARTIFACT_ROOT),
+    ).resolve_for_admission(ModelStage.PRODUCTION)
+    for fields in ({}, {"model_version": selected.model_version}):
+        response = client.post(
+            "/predictions", headers=auth_headers, files=image_upload(), data=fields
+        )
+        assert response.status_code == 202
+        row = db.get(Prediction, response.json()["prediction_id"])
+        assert row.selected_model_version == selected.model_version
+        assert row.selected_package_id == selected.package_id
+        assert row.selected_package_manifest_sha256 == selected.package_manifest_sha256
+
+
+def test_openapi_exposes_optional_model_version():
+    spec = app.openapi()
+    request = spec["paths"]["/predictions"]["post"]["requestBody"]
+    ref = request["content"]["multipart/form-data"]["schema"]["$ref"]
+    form = spec["components"]["schemas"][ref.split("/")[-1]]
+    assert form["properties"]["model_version"]["anyOf"] == [
+        {"type": "string"},
+        {"type": "null"},
+    ]
+    assert "model_version" not in form["required"]

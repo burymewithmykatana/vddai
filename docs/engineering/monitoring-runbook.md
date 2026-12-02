@@ -219,3 +219,14 @@ repository root:
 promtool check config deploy/monitoring/prometheus/prometheus.yml
 promtool test rules deploy/monitoring/prometheus/alerts.test.yml
 ```
+
+## Registry v2 quality windows
+
+Each observed package has its own rolling quality window and can use only a
+reference matching its package and lineage. To enable private staging metrics,
+set `METRICS_ENABLED=true` and use `METRICS_QUALITY_REFERENCE_FILE` and optionally
+`METRICS_QUALITY_REFERENCE_FILE_2`. Both must point to JSON files under
+`/app/artifacts/evaluations/monitoring`. For a worker with no recent observations,
+the report shows zero observations, an unavailable comparison, and null warnings.
+With active windows, results appear under `packages`. Evaluate score shifts for
+each package independently.

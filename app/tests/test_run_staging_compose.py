@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -17,11 +18,13 @@ def _digest(name: str, character: str) -> str:
 
 
 def _staging_environment(env_file: Path) -> dict[str, str]:
+    artifact_root = env_file.parent / "artifacts"
+    (artifact_root / "registry").mkdir(parents=True, exist_ok=True)
     return {
         "VDDAI_STAGING_ENV_FILE": str(env_file),
         "VDDAI_STAGING_FQDN": "staging.vddai.example",
         "VDDAI_APPLICATION_IMAGE": _digest("ghcr.io/example/vddai", "a"),
-        "VDDAI_ARTIFACTS_PATH": "/srv/vddai/artifacts",
+        "VDDAI_ARTIFACTS_PATH": artifact_root.as_posix(),
         "VDDAI_POSTGRES_IMAGE": _digest("docker.io/library/postgres", "b"),
         "VDDAI_REDIS_IMAGE": _digest("docker.io/library/redis", "c"),
         "VDDAI_CADDY_IMAGE": _digest("docker.io/library/caddy", "d"),
@@ -94,7 +97,18 @@ def test_staging_compose_uses_immutable_images_and_internal_dependencies(
     assert '"ports": ["5432:5432"]' not in observed_document
     assert '"ports": ["6379:6379"]' not in observed_document
     assert '"ports": ["80:80", "443:443"]' in observed_document
-    assert '"read_only"' not in observed_document
+    services = json.loads(observed_document)["services"]
+    maintenance = services["maintenance"]
+    assert maintenance["read_only"] and maintenance["profiles"] == ["maintenance"]
+    assert (
+        maintenance["image"] == services["worker"]["image"] == services["api"]["image"]
+    )
+    assert maintenance["entrypoint"] == ["python", "-m"]
+    assert maintenance["restart"] == "no" and "ports" not in maintenance
+    assert set(maintenance["depends_on"]) == {"postgres"}
+    assert maintenance["volumes"][1]["target"] == "/app/artifacts/registry"
+    assert maintenance["volumes"][1]["bind"] == {"create_host_path": False}
+    assert maintenance["tmpfs"] == ["/tmp:rw,nosuid,nodev"]
     assert "/app/artifacts:ro" in observed_document
     assert "http://localhost:8000/health/model" in observed_document
     assert ".:/app" not in observed_document
@@ -334,6 +348,16 @@ def test_staging_literals_survive_real_compose_render(
     env_file = tmp_path / "staging.env"
     _write_staging_environment(env_file, jwt_secret="synthetic-jwt_+/%=:!key")
     settings = run_staging_compose._parse_env_file(env_file)
+    settings["METRICS_ENABLED"] = "true"
+    monitoring = tmp_path / "artifacts" / "evaluations" / "monitoring"
+    monitoring.mkdir(parents=True)
+    for key, name in zip(
+        run_staging_compose._REFERENCE_SETTINGS,
+        ("baseline.json", "patchcore.json"),
+        strict=True,
+    ):
+        (monitoring / name).write_text("{}")
+        settings[key] = f"/app/artifacts/evaluations/monitoring/{name}"
     password = "synthetic-Long_Random.123~password"
     settings["POSTGRES_PASSWORD"] = password
     settings["DATABASE_URL"] = (
@@ -347,7 +371,7 @@ def test_staging_literals_survive_real_compose_render(
     environment = _staging_environment(env_file)
     document = run_staging_compose.staging_compose_document(
         application_image=environment["VDDAI_APPLICATION_IMAGE"],
-        artifacts_path=tmp_path.as_posix(),
+        artifacts_path=environment["VDDAI_ARTIFACTS_PATH"],
         environment_file=env_file,
         fqdn=environment["VDDAI_STAGING_FQDN"],
         settings=settings,
@@ -378,7 +402,13 @@ def test_staging_literals_survive_real_compose_render(
     assert rendered["name"] == "vddai-staging"
     for service in ("api", "worker"):
         actual = rendered["services"][service]["environment"]
-        for key in ("JWT_SECRET_KEY", "POSTGRES_PASSWORD", "DATABASE_URL"):
+        for key in (
+            "METRICS_ENABLED",
+            "JWT_SECRET_KEY",
+            "POSTGRES_PASSWORD",
+            "DATABASE_URL",
+            *run_staging_compose._REFERENCE_SETTINGS,
+        ):
             assert actual[key] == settings[key]
         migration_config = Config("alembic.ini")
         assert not migration_config.get_main_option("sqlalchemy.url")
@@ -438,3 +468,74 @@ def test_staging_rejects_passwords_incompatible_with_migration_startup(
         run_staging_compose.run_staging_compose(
             ["up", "-d"], environ=_staging_environment(env_file)
         )
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "ref.json",
+        "/app/artifacts/evaluations/monitoring/../private.json",
+        "/app/artifacts/evaluations/monitoring//ref.json",
+        "/app/artifacts/evaluations/monitoring/ref.txt",
+        "/app/artifacts/evaluations/monitoring/missing.json",
+        "/app/artifacts/registry/ref.json",
+    ],
+)
+def test_monitoring_reference_is_an_existing_contained_json(tmp_path, reference):
+    (tmp_path / "registry").mkdir()
+    with pytest.raises(run_staging_compose.StagingComposeValidationError):
+        run_staging_compose._validated_registry_mount(
+            tmp_path, {"METRICS_QUALITY_REFERENCE_FILE_2": reference}
+        )
+
+
+@pytest.mark.parametrize(
+    "location", ["registry", "registry/member", "evaluations/monitoring"]
+)
+def test_registry_mount_rejects_escaping_links(tmp_path, location):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ref.json").write_text("{}")
+    root = tmp_path / "artifacts"
+    link = root / location
+    link.parent.mkdir(parents=True)
+    if location != "registry":
+        (root / "registry").mkdir(exist_ok=True)
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+            check=True,
+            capture_output=True,
+        )
+    settings = {}
+    if location == "evaluations/monitoring":
+        settings["METRICS_QUALITY_REFERENCE_FILE"] = (
+            "/app/artifacts/evaluations/monitoring/ref.json"
+        )
+    with pytest.raises(run_staging_compose.StagingComposeValidationError):
+        run_staging_compose._validated_registry_mount(root, settings)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("METRICS_ENABLED", "unexpected"),
+        ("METRICS_BIND_MODE", "container"),
+        ("METRICS_WORKER_PORT", "8000"),
+        (
+            "METRICS_QUALITY_REFERENCE_FILE_3",
+            "/app/artifacts/evaluations/monitoring/ref.json",
+        ),
+    ],
+)
+def test_staging_keeps_private_metrics_settings_bounded(tmp_path, key, value):
+    env_file = tmp_path / "staging.env"
+    _write_staging_environment(env_file)
+    values = run_staging_compose._parse_env_file(env_file)
+    values[key] = value
+    with pytest.raises(run_staging_compose.StagingComposeValidationError):
+        run_staging_compose.validate_staging_settings(values)

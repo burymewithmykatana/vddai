@@ -29,8 +29,8 @@ from app.models.prediction import Prediction, PredictionStatus
 from app.services.image_storage_service import StoredImage
 from app.services.quality_monitor import (
     DIMENSION_BOUNDS,
+    PartitionedQualityWindows,
     QualityReference,
-    QualityWindow,
     monitored_format,
 )
 
@@ -181,9 +181,15 @@ class ApiMetrics:
 
 
 class WorkerMetrics:
-    def __init__(self, quality_reference: QualityReference | None = None) -> None:
+    def __init__(
+        self,
+        quality_reference: QualityReference | None = None,
+        additional_quality_reference: QualityReference | None = None,
+    ) -> None:
         self.registry = registry = CollectorRegistry()
-        self.quality = QualityWindow(quality_reference)
+        self.quality = PartitionedQualityWindows(
+            quality_reference, additional_quality_reference
+        )
         registry.register(self.quality)
         self._ready = Gauge(
             "vddai_worker_ready",

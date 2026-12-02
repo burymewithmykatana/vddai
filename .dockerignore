@@ -12,7 +12,8 @@
 *.db
 app/tests
 docs
-scripts
+scripts/*
+!scripts/registry_maintenance.py
 uploads
 postgres_data
 artifacts

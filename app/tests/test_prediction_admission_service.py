@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -23,6 +24,18 @@ from app.services.prediction_admission_service import (
 )
 
 pytestmark = pytest.mark.w7_production_gate
+
+
+@pytest.fixture(autouse=True)
+def selected_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "app.services.prediction_admission_service.PromotedModelResolver.resolve_for_admission",
+        lambda *args: SimpleNamespace(
+            model_version="fixture-model-v1",
+            package_id="fixture-package-v1",
+            package_manifest_sha256="sha256:" + "a" * 64,
+        ),
+    )
 
 
 @pytest.fixture

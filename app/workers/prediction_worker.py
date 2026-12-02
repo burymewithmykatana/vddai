@@ -1,6 +1,7 @@
 import datetime as dt
 import math
 import time
+from pathlib import Path
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Protocol
@@ -22,7 +23,8 @@ with guard_service_startup("worker") if __name__ == "__main__" else nullcontext(
     from app.contracts.inference import AnomalyInferenceResult
     from app.db.session import SessionLocal
     from app.models.prediction import Prediction, PredictionStatus
-    from app.services.anomaly_inference_service import get_anomaly_inference_service
+    from app.core.config import settings
+    from app.services.anomaly_inference_service import get_pinned_inference_service
     from app.services.image_preprocessing_service import ImagePreprocessingError
     from app.services.image_storage_service import (
         ImageStorageError,
@@ -37,7 +39,10 @@ with guard_service_startup("worker") if __name__ == "__main__" else nullcontext(
         worker_metrics,
     )
     from app.services.model_package_loader import ModelPackageError
-    from app.services.promoted_model_resolver import PromotedModelResolutionError
+    from app.services.promoted_model_resolver import (
+        PromotedModelResolutionError,
+        PromotedModelResolver,
+    )
     from app.services.quality_monitor import quality_observer, read_quality_reference
 
 
@@ -131,6 +136,9 @@ class ClaimedPrediction:
     prediction_id: int
     image_object_key: str
     attempt: int
+    selected_model_version: str | None = None
+    selected_package_id: str | None = None
+    selected_package_manifest_sha256: str | None = None
 
 
 def _log_attempt(
@@ -383,6 +391,9 @@ def _claim_next_prediction(
 
     prediction_id = prediction.id
     image_object_key = prediction.image_object_key
+    selected_model_version = prediction.selected_model_version
+    selected_package_id = prediction.selected_package_id
+    selected_package_manifest_sha256 = prediction.selected_package_manifest_sha256
     try:
         if (
             prediction.status == PredictionStatus.PROCESSING.value
@@ -435,6 +446,9 @@ def _claim_next_prediction(
         prediction_id=prediction_id,
         image_object_key=image_object_key,
         attempt=attempt,
+        selected_model_version=selected_model_version,
+        selected_package_id=selected_package_id,
+        selected_package_manifest_sha256=selected_package_manifest_sha256,
     )
 
 
@@ -697,7 +711,28 @@ def process_next_prediction(
     started_ns = time.perf_counter_ns()
     model_version = None
     try:
-        service = inference_service or get_anomaly_inference_service()
+        if not all(
+            (
+                claim.selected_model_version,
+                claim.selected_package_id,
+                claim.selected_package_manifest_sha256,
+            )
+        ):
+            raise PromotedModelResolutionError(
+                "Prediction has no pinned model identity."
+            )
+        if inference_service is None:
+            root = Path(settings.MODEL_ARTIFACT_ROOT).resolve()
+            selection = PromotedModelResolver(
+                Path(settings.MODEL_REGISTRY_PATH), repository_root=root
+            ).resolve_pinned(
+                claim.selected_model_version,
+                claim.selected_package_id,
+                claim.selected_package_manifest_sha256,
+            )
+            service = get_pinned_inference_service(selection, repository_root=root)
+        else:
+            service = inference_service
         storage = storage_service or image_storage_service
         operation = LogEvent.STORAGE_READ
         error_code = LogError.STORAGE_READ_FAILED
@@ -711,6 +746,10 @@ def process_next_prediction(
         error_code = LogError.INFERENCE_FAILED
         started_ns = time.perf_counter_ns()
         result = service.predict(image_contents)
+        if result.model_version != claim.selected_package_id:
+            raise PromotedModelResolutionError(
+                "Inference returned a different pinned package."
+            )
         model_version = result.model_version
         _log_attempt(
             LogEvent.INFERENCE,
@@ -779,6 +818,9 @@ def run_forever(poll_interval_seconds: float = 1.0) -> None:
 
 def main() -> None:
     from app.core.config import settings
+    from app.services.patchcore_cpu import initialize_patchcore_profile
+
+    initialize_patchcore_profile()
 
     setup_logging()
     try:
@@ -788,7 +830,11 @@ def main() -> None:
                 read_quality_reference(
                     settings.METRICS_QUALITY_REFERENCE_FILE,
                     allow_synthetic=settings.ENVIRONMENT == "test",
-                )
+                ),
+                read_quality_reference(
+                    settings.METRICS_QUALITY_REFERENCE_FILE_2,
+                    allow_synthetic=settings.ENVIRONMENT == "test",
+                ),
             )
 
         with serve_metrics(settings, "worker", create_metrics) as metrics:

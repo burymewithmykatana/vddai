@@ -2,7 +2,18 @@ import math
 from datetime import UTC, datetime
 from enum import Enum
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    inspect,
+    event,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.contracts.inference import (
@@ -11,6 +22,7 @@ from app.contracts.inference import (
     PredictionLabel,
 )
 from app.db.base import Base
+from app.db.prediction_pin_v1 import install_prediction_pin_guard
 
 
 class PredictionStatus(str, Enum):
@@ -23,6 +35,15 @@ class PredictionStatus(str, Enum):
 
 class Prediction(Base):
     __tablename__ = "predictions"
+    __table_args__ = (
+        CheckConstraint(
+            "(selected_model_version IS NULL AND selected_package_id IS NULL AND "
+            "selected_package_manifest_sha256 IS NULL) OR "
+            "(selected_model_version IS NOT NULL AND selected_package_id IS NOT NULL AND "
+            "selected_package_manifest_sha256 IS NOT NULL)",
+            name="ck_predictions_selected_package_complete",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
 
@@ -85,6 +106,27 @@ class Prediction(Base):
         String(100),
         nullable=True,
     )
+
+    selected_model_version: Mapped[str | None] = mapped_column(
+        String(100), nullable=True
+    )
+    selected_package_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    selected_package_manifest_sha256: Mapped[str | None] = mapped_column(
+        String(71), nullable=True
+    )
+
+    @validates(
+        "selected_model_version",
+        "selected_package_id",
+        "selected_package_manifest_sha256",
+    )
+    def validate_selection_immutable(self, key: str, value: str | None) -> str | None:
+        state = inspect(self)
+        if state.detached and (key not in state.dict or state.dict[key] != value):
+            raise ValueError("Admitted model selection is immutable.")
+        if state.persistent and getattr(self, key) != value:
+            raise ValueError("Admitted model selection is immutable.")
+        return value
 
     model_lineage: Mapped[dict[str, object] | None] = mapped_column(
         JSON(none_as_null=True),
@@ -358,3 +400,18 @@ class Prediction(Base):
         "User",
         back_populates="predictions",
     )
+
+
+@event.listens_for(Prediction.__table__, "after_create")
+def _install_prediction_pin_guard(table, connection, **kwargs):
+    install_prediction_pin_guard(connection)
+
+
+@event.listens_for(Prediction.__table__, "after_drop")
+def _remove_prediction_pin_function(table, connection, **kwargs):
+    # Both databases drop the trigger with its table. PostgreSQL also has a
+    # standalone function, absent when dropping a legacy schema in tests.
+    if connection.dialect.name == "postgresql":
+        connection.exec_driver_sql(
+            "DROP FUNCTION IF EXISTS reject_prediction_pin_update()"
+        )

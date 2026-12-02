@@ -3,7 +3,7 @@
 import math
 import time
 from bisect import bisect_left
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -156,6 +156,11 @@ class QualityWindow:
         while self._minutes and self._minutes[0].minute <= minute - WINDOW_MINUTES:
             self._minutes.popleft()
 
+    def has_observations(self, minute: int) -> bool:
+        with self._lock:
+            self._expire(minute)
+            return bool(self._minutes)
+
     def observe(self, image: PreprocessedImage, result: AnomalyInferenceResult) -> None:
         measured = image_quality(image)
         lineage = result.model_lineage
@@ -305,3 +310,76 @@ class QualityWindow:
             for signal, crossed in zip(WARNING_SIGNALS, thresholds, strict=True):
                 warning.add_metric([signal], int(crossed))
             yield warning
+
+
+class PartitionedQualityWindows:
+    """Bound independent quality windows to two immutable package identities."""
+
+    def __init__(
+        self,
+        reference: QualityReference | None,
+        additional_reference: QualityReference | None = None,
+    ) -> None:
+        references = [
+            item for item in (reference, additional_reference) if item is not None
+        ]
+        identities = [
+            (item.package_id, item.manifest_fingerprint, item.preprocessing_version)
+            for item in references
+        ]
+        self._references = dict(zip(identities, references, strict=True))
+        if (
+            len(identities) == 2
+            and identities[0] == identities[1]
+            and references[0] != references[1]
+        ):
+            # An ambiguous reference cannot safely drive a comparison.
+            self._references.pop(identities[0])
+        self._lock = Lock()
+        self._windows: OrderedDict[tuple[str, str, str], QualityWindow] = OrderedDict()
+
+    def _expire(self, minute: int) -> None:
+        for key, window in list(self._windows.items()):
+            if not window.has_observations(minute):
+                del self._windows[key]
+
+    def observe(self, image: PreprocessedImage, result: AnomalyInferenceResult) -> None:
+        key = (
+            result.model_version,
+            result.model_lineage.manifest_fingerprint,
+            result.model_lineage.preprocessing_schema_version,
+        )
+        with self._lock:
+            self._expire(int(time.monotonic() // 60))
+            window = self._windows.get(key)
+            if window is None:
+                if len(self._windows) == 2:
+                    self._windows.popitem(last=False)
+                reference = self._references.get(key)
+                window = self._windows[key] = QualityWindow(reference)
+            else:
+                self._windows.move_to_end(key)
+            window.observe(image, result)
+
+    def collect(self) -> Iterator[GaugeMetricFamily]:
+        with self._lock:
+            self._expire(int(time.monotonic() // 60))
+            windows = list(self._windows.items())
+        if not windows:
+            # Emit the legacy idle series without assigning a package identity.
+            yield from QualityWindow(None).collect()
+            return
+        families: dict[str, GaugeMetricFamily] = {}
+        for key, window in windows:
+            for family in window.collect():
+                for sample in family.samples:
+                    labels = dict(sample.labels)
+                    labels["package_id"] = key[0]
+                    names = sorted(labels)
+                    aggregate = families.get(family.name)
+                    if aggregate is None:
+                        aggregate = families[family.name] = GaugeMetricFamily(
+                            family.name, family.documentation, labels=names
+                        )
+                    aggregate.add_metric([labels[name] for name in names], sample.value)
+        yield from families.values()
