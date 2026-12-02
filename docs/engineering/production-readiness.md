@@ -714,3 +714,17 @@ Reviewer records findings in a new immutable report under `docs/reviews/`. QA
 then reruns the approved subject and maps evidence to every W7D4 criterion.
 Documentation may update this current document only after eligible review and
 QA evidence. Deployment and merge remain explicit human gates.
+
+## Registry v2 maintenance
+
+The previous staging evidence above describes the v1 release. For a v2 upgrade,
+stop the old API, drain legacy jobs with the old worker, stop the worker, and
+verify PostgreSQL and artifact backups. Use the digest-pinned staging launcher
+with `run --rm maintenance alembic upgrade head`, then
+`run --rm maintenance scripts.registry_maintenance migrate --backup <registry-backup> --actor <operator>`.
+Place the backup under `/app/artifacts/registry`. Validate the effective default,
+package checksums and matching API and worker after startup before explicitly
+running `run --rm maintenance scripts.registry_maintenance resume`. Keep
+admission paused on ambiguous results. Registry mutations require separate human
+approval and an auditable maintenance operation.
+See [ADR 0017](../decisions/0017-bounded-multi-model-serving.md).

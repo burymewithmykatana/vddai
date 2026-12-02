@@ -1,6 +1,14 @@
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    false,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -30,3 +38,10 @@ class PredictionAdmissionControl(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    maintenance_paused: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    maintenance_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    maintenance_paused_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
+    )

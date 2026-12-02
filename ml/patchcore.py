@@ -159,7 +159,10 @@ class PatchExtractor(nn.Module):
 
 
 def load_extractor(path: Path) -> PatchExtractor:
-    data = verified_checkpoint(path)
+    return extractor_from_verified_checkpoint(verified_checkpoint(path))
+
+
+def extractor_from_verified_checkpoint(data: bytes) -> PatchExtractor:
     try:
         state = torch.load(BytesIO(data), weights_only=True, map_location="cpu")
         backbone = resnet18(weights=None)

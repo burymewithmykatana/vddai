@@ -5,6 +5,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     Request,
@@ -29,6 +30,7 @@ from app.services.prediction_admission_service import (
     PredictionUserOutstandingExceededError,
     prediction_admission_service,
 )
+from app.services.promoted_model_resolver import UnapprovedModelVersionError
 
 _log = partial(log_event, service="api")
 
@@ -81,6 +83,17 @@ def _store_prediction_image(image: UploadFile) -> StoredImage:
     return stored_image
 
 
+async def _multipart_model_version(request: Request) -> str | None:
+    # FastAPI normalizes an empty Form string to its default. Read the cached
+    # multipart values to distinguish omission and detect repeated fields.
+    values = (await request.form()).getlist("model_version")
+    if not values:
+        return None
+    if len(values) != 1 or not isinstance(values[0], str):
+        return ""
+    return values[0]
+
+
 @router.post(
     "",
     response_model=PredictionQueuedResponse,
@@ -89,6 +102,11 @@ def _store_prediction_image(image: UploadFile) -> StoredImage:
 def create_prediction_job(
     request: Request,
     image: UploadFile = File(...),
+    model_version: object = Form(
+        default=None,
+        json_schema_extra={"anyOf": [{"type": "string"}, {"type": "null"}]},
+    ),
+    selected_version: str | None = Depends(_multipart_model_version),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> PredictionQueuedResponse:
@@ -146,8 +164,15 @@ def create_prediction_job(
             db,
             user_id=user_id,
             stored_image=stored_image,
+            model_version=selected_version,
         )
         db.commit()
+    except UnapprovedModelVersionError as exc:
+        db.rollback()
+        _delete_orphaned_image(stored_image.object_key)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Model version not found."
+        ) from exc
     except PredictionUserOutstandingExceededError as exc:
         db.rollback()
         _delete_orphaned_image(stored_image.object_key)

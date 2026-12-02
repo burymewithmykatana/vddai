@@ -21,6 +21,7 @@ their status or an amendment explicitly says otherwise.
 | [`0014`](0014-single-host-staging-environment.md) | Accepted | Reproducible single-host staging environment |
 | [`0015`](0015-private-observability.md) | Accepted | Private service metrics |
 | [`0016`](0016-hs256-jwt-provider-and-strict-audit.md) | Accepted | HS256 JWT provider and strict dependency audit |
+| [`0017`](0017-bounded-multi-model-serving.md) | Accepted | Bounded multi-model serving |
 
 Create the next zero-padded number for a new decision. Preserve historical
 context, record consequences, and mark replaced decisions as superseded rather

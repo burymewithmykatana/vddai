@@ -3,11 +3,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.contracts.model_registry import serving_environment
 from app.models.prediction import Prediction, PredictionStatus
 from app.models.prediction_admission import (
     PredictionAdmissionControl,
@@ -15,6 +17,11 @@ from app.models.prediction_admission import (
 )
 from app.models.user import User
 from app.services.image_storage_service import StoredImage
+from app.services.promoted_model_resolver import (
+    PromotedModelResolutionError,
+    PromotedModelResolver,
+    UnapprovedModelVersionError,
+)
 
 
 class PredictionAdmissionUnavailableError(RuntimeError):
@@ -140,6 +147,7 @@ class PredictionAdmissionService:
         *,
         user_id: int,
         stored_image: StoredImage,
+        model_version: str | None = None,
         policy: PredictionAdmissionPolicy | None = None,
     ) -> Prediction:
         effective_policy = policy or _configured_policy()
@@ -152,6 +160,27 @@ class PredictionAdmissionService:
             raise PredictionAdmissionUnavailableError(
                 "Prediction admission control row is missing."
             )
+        if admission_control.maintenance_paused:
+            raise PredictionAdmissionUnavailableError(
+                "Admission is paused for maintenance."
+            )
+
+        try:
+            environment = serving_environment(settings.ENVIRONMENT)
+            selection = PromotedModelResolver(
+                Path(settings.MODEL_REGISTRY_PATH),
+                repository_root=Path(settings.MODEL_ARTIFACT_ROOT),
+            ).resolve_for_admission(environment, model_version)
+        except UnapprovedModelVersionError:
+            raise
+        except PromotedModelResolutionError as exc:
+            raise PredictionAdmissionUnavailableError(
+                "Registry selection is unavailable."
+            ) from exc
+        except ValueError as exc:
+            raise PredictionAdmissionUnavailableError(
+                "Serving environment is invalid."
+            ) from exc
 
         outstanding_statuses = (
             PredictionStatus.QUEUED.value,
@@ -185,6 +214,9 @@ class PredictionAdmissionService:
             image_width=stored_image.width,
             image_height=stored_image.height,
             status=PredictionStatus.QUEUED.value,
+            selected_model_version=selection.model_version,
+            selected_package_id=selection.package_id,
+            selected_package_manifest_sha256=selection.package_manifest_sha256,
         )
         db.add(prediction)
         return prediction

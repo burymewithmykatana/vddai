@@ -127,6 +127,7 @@ class LoadedCandidate:
     fit: Fit
     validation: Validation
     features: np.ndarray
+    checkpoint: bytes | None
 
 
 def canonical_json(value: object) -> bytes:
@@ -165,7 +166,12 @@ def read_record[Schema: Record](
     path: Path, schema: type[Schema], expected_sha256: str | None = None
 ) -> Schema:
     try:
-        data = path.read_bytes()
+        with path.open("rb") as handle:
+            data = handle.read(16_000_001)
+        if len(data) > 16_000_000:
+            raise PatchCoreError(
+                f"PatchCore {path.name} exceeds its metadata size limit."
+            )
         if expected_sha256 is not None and sha256_bytes(data) != expected_sha256:
             raise PatchCoreError(f"PatchCore checksum mismatch for {path.name}.")
         return schema.model_validate_json(data)
@@ -278,12 +284,12 @@ def load_fit(
 
 
 def validate_calibration_inputs(
-    validation: Validation, fit: Fit, fit_path: Path
+    validation: Validation, fit: Fit, fit_sha256: str
 ) -> None:
     validate_basis(validation.basis)
     validate_inputs([row.sample for row in validation.scores], "validation")
     disjoint_bytes(fit.inputs, [row.sample for row in validation.scores])
-    if validation.basis != fit.basis or validation.fit_sha256 != sha256_file(fit_path):
+    if validation.basis != fit.basis or validation.fit_sha256 != fit_sha256:
         raise PatchCoreError("PatchCore validation scores do not match the input bank.")
 
 
@@ -305,8 +311,15 @@ def candidate_id(record: Candidate) -> str:
     )
 
 
-def load_candidate(root: Path) -> LoadedCandidate:
-    record = read_record(member(root, CANDIDATE_FILE), Candidate)
+def load_candidate(
+    root: Path,
+    *,
+    expected_manifest_sha256: str | None = None,
+    retain_checkpoint: bool = False,
+) -> LoadedCandidate:
+    record = read_record(
+        member(root, CANDIDATE_FILE), Candidate, expected_manifest_sha256
+    )
     validate_basis(record.basis)
     if (
         record.candidate_id != candidate_id(record)
@@ -314,7 +327,17 @@ def load_candidate(root: Path) -> LoadedCandidate:
         or record.members[WEIGHTS_FILE] != WEIGHTS_SHA256
     ):
         raise PatchCoreError("PatchCore candidate identity or members are invalid.")
-    if sha256_file(member(root, WEIGHTS_FILE)) != record.members[WEIGHTS_FILE]:
+    weights = member(root, WEIGHTS_FILE)
+    checkpoint = None
+    if retain_checkpoint:
+        with weights.open("rb") as handle:
+            checkpoint = handle.read(50_000_001)
+        if len(checkpoint) > 50_000_000:
+            raise PatchCoreError("PatchCore checkpoint exceeds the supported size.")
+        checkpoint_digest = sha256_bytes(checkpoint)
+    else:
+        checkpoint_digest = sha256_file(weights)
+    if checkpoint_digest != record.members[WEIGHTS_FILE]:
         raise PatchCoreError("PatchCore candidate checkpoint checksum does not match.")
     fit, features = load_fit(
         root,
@@ -324,9 +347,9 @@ def load_candidate(root: Path) -> LoadedCandidate:
     validation = read_record(
         member(root, VALIDATION_FILE), Validation, record.members[VALIDATION_FILE]
     )
-    validate_calibration_inputs(validation, fit, member(root, FIT_FILE))
+    validate_calibration_inputs(validation, fit, record.members[FIT_FILE])
     if fit.basis != record.basis or calibrate(validation) != record.calibration:
         raise PatchCoreError(
             "PatchCore candidate lineage or calibrated threshold is invalid."
         )
-    return LoadedCandidate(record, fit, validation, features)
+    return LoadedCandidate(record, fit, validation, features, checkpoint)

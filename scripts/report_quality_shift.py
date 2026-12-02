@@ -35,6 +35,31 @@ def report_from_scrape(text: str) -> dict[str, object]:
                     raise ValueError("Invalid quality metric sample.")
                 samples[key] = sample.value
 
+    package_ids = {
+        dict(labels)["package_id"]
+        for (name, labels) in samples
+        if name == "vddai_quality_window_count" and "package_id" in dict(labels)
+    }
+    if package_ids:
+        if len(package_ids) > 2:
+            raise ValueError("Quality package cardinality exceeds the serving bound.")
+        reports = []
+        for package_id in sorted(package_ids):
+            selected = {}
+            for (name, labels), metric in samples.items():
+                label_map = dict(labels)
+                if label_map.get("package_id") != package_id:
+                    continue
+                if name != "vddai_quality_package_info":
+                    del label_map["package_id"]
+                selected[(name, tuple(sorted(label_map.items())))] = metric
+            reports.append(_report_from_samples(selected))
+        return {"packages": reports}
+    return _report_from_samples(samples)
+
+
+def _report_from_samples(samples: dict) -> dict[str, object]:
+
     def value(suffix: str, **labels: str) -> float:
         key = (f"vddai_quality_{suffix}", tuple(sorted(labels.items())))
         if key not in samples:

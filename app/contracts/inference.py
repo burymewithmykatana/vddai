@@ -120,6 +120,44 @@ class InferencePackageLineage(BaseModel):
         return value
 
 
+class PatchCoreInferencePackageLineage(BaseModel):
+    """Public-safe lineage for a sealed PatchCore inference package."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    contract_schema_version: Literal["vddai.production_inference.v2"]
+    schema_version: Literal["vddai.inference_package.patchcore.v2"]
+    package_id: str = Field(
+        min_length=8, max_length=100, pattern=r"^[a-z0-9][a-z0-9-]+$"
+    )
+    registry_model_version: str = Field(
+        min_length=8, max_length=100, pattern=r"^[a-z0-9][a-z0-9-]+$"
+    )
+    package_manifest_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    preprocessing_schema_version: Literal["vddai.preprocessing.rgb_chw_bilinear.v1"]
+    dataset_name: Literal["MVTec AD"]
+    dataset_category: Literal["tile"]
+    dataset_version: str = Field(min_length=1)
+    manifest_fingerprint: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    candidate_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    weights_source_revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+    weights_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    feature_layers: tuple[Literal["layer2"], Literal["layer3"]]
+    feature_dimension: Literal[384]
+    patch_grid: tuple[Literal[28], Literal[28]]
+    bank_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    bank_schema_version: Literal["vddai.patchcore.bank.v1"]
+    training_sample_count: int = Field(gt=0)
+    coreset_parameters: dict[str, object]
+    scorer_distance: Literal["euclidean"]
+    scorer_aggregation: Literal["maximum_patch_distance_with_support_reweighting"]
+    support_neighbors: Literal[9]
+    threshold_policy: Literal["normal_validation_quantile"]
+    threshold_quantile: Literal[0.95]
+    threshold_value: float = Field(ge=0, allow_inf_nan=False)
+    validation_artifact_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
 def classify_anomaly_score(
     *,
     score: float,
@@ -141,7 +179,7 @@ class AnomalyInferenceResult:
     anomaly_score: float
     threshold: float
     model_version: str
-    model_lineage: InferencePackageLineage
+    model_lineage: InferencePackageLineage | PatchCoreInferencePackageLineage
     latency_ms: int
 
     def __post_init__(self) -> None:

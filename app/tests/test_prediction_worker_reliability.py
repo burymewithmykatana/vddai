@@ -46,7 +46,9 @@ def db() -> Session:
         session.close()
 
 
-def create_prediction(db: Session, *, created_at: datetime) -> Prediction:
+def create_prediction(
+    db: Session, *, created_at: datetime, package_id: str = "fixture-metrics-v1"
+) -> Prediction:
     prediction = Prediction(
         user_id=1,
         image_object_key="predictions/reliability.png",
@@ -55,6 +57,9 @@ def create_prediction(db: Session, *, created_at: datetime) -> Prediction:
         image_height=16,
         status=PredictionStatus.QUEUED.value,
         created_at=created_at,
+        selected_model_version=f"{package_id}-test",
+        selected_package_id=package_id,
+        selected_package_manifest_sha256="sha256:" + "a" * 64,
     )
     db.add(prediction)
     db.commit()
@@ -211,6 +216,7 @@ def test_retryable_storage_failure_retries_and_completes(
     prediction = create_prediction(
         db,
         created_at=current_time[0] - timedelta(seconds=1),
+        package_id="package-retry-v1",
     )
     storage = MutableStorage(ImageStorageError("temporarily unreadable"))
     inference = DeterministicInferenceService(result_for("package-retry-v1"))
@@ -283,6 +289,7 @@ def test_retry_exhaustion_becomes_terminal_failure(
     prediction = create_prediction(
         db,
         created_at=current_time[0] - timedelta(seconds=1),
+        package_id="package-exhaust-v1",
     )
     storage = MutableStorage(ImageStorageError("still unreadable"))
     inference = DeterministicInferenceService(result_for("package-exhaust-v1"))
@@ -342,6 +349,7 @@ def test_lowered_retry_limit_fails_due_retry_without_another_attempt(
     prediction = create_prediction(
         db,
         created_at=current_time[0] - timedelta(seconds=1),
+        package_id="package-lowered-v1",
     )
     storage = MutableStorage(ImageStorageError("temporarily unreadable"))
     inference = DeterministicInferenceService(result_for("package-lowered-v1"))
@@ -418,7 +426,9 @@ def test_claim_commit_failure_leaves_job_queued_without_consuming_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = datetime(2026, 8, 20, 10, 0, 0)
-    prediction = create_prediction(db, created_at=now - timedelta(seconds=1))
+    prediction = create_prediction(
+        db, created_at=now - timedelta(seconds=1), package_id="package-ambiguous-v1"
+    )
     real_commit = db.commit
 
     def fail_claim_commit() -> None:
@@ -449,7 +459,9 @@ def test_ambiguous_result_commit_detects_already_completed_row(
 ) -> None:
     setup_logging()
     now = datetime(2026, 8, 20, 10, 0, 0)
-    prediction = create_prediction(db, created_at=now - timedelta(seconds=1))
+    prediction = create_prediction(
+        db, created_at=now - timedelta(seconds=1), package_id="package-ambiguous-v1"
+    )
     real_commit = db.commit
     commit_calls = 0
 
@@ -511,6 +523,7 @@ def test_worker_restart_recovers_expired_attempt(
     prediction = create_prediction(
         db,
         created_at=current_time[0] - timedelta(seconds=1),
+        package_id="package-restart-v1",
     )
     prediction_id = prediction.id
 
@@ -567,6 +580,7 @@ def test_interruption_after_inference_before_settlement_is_recoverable(
     prediction = create_prediction(
         db,
         created_at=current_time - timedelta(seconds=1),
+        package_id="package-interrupted-v1",
     )
     prediction_id = prediction.id
     inference = DeterministicInferenceService(result_for("package-interrupted-v1"))

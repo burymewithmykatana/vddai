@@ -114,7 +114,7 @@ def test_postgres_migration_upgrade_downgrade_reupgrade_preserves_legacy_data() 
         migration_config = _alembic_config(schema_database_url)
         _seed_legacy_schema(schema_engine)
 
-        command.upgrade(migration_config, "head")
+        command.upgrade(migration_config, ALEMBIC_HEAD)
 
         upgraded_tables = set(sa.inspect(schema_engine).get_table_names())
         upgraded_columns = {
@@ -176,7 +176,7 @@ def test_postgres_migration_upgrade_downgrade_reupgrade_preserves_legacy_data() 
             "error_message": "legacy diagnostic",
         }
 
-        command.upgrade(migration_config, "head")
+        command.upgrade(migration_config, ALEMBIC_HEAD)
 
         reupgraded_tables = set(sa.inspect(schema_engine).get_table_names())
         reupgraded_columns = {

@@ -1008,17 +1008,15 @@ configured interval. Docker Compose starts this worker only after the API has
 completed migrations and passed its health check.
 
 `MODEL_REGISTRY_PATH` identifies the local registry and `MODEL_ARTIFACT_ROOT`
-constrains its repository-relative artifact paths. The worker reads exactly the
-version selected by the registry's production pointer; it never scans for the
-newest directory or falls back to legacy paths. The selected package still
-contains the run's `run_manifest.json` and referenced `threshold.json`, plus
-the bank's `metadata.json` and referenced `features.npz`. See ADR 0004 for the
-package validation contract and ADR 0008 for registry-selected serving.
-
-`GET /health/model` reports the immutable selected version and package ID. It
-does not expose registry or artifact paths. A missing or invalid production
-selection returns `503` and inference fails closed until a human-approved
-candidate is promoted.
+constrains its repository-relative artifact paths. Registry v2 allows up to two
+approved versions per environment. Omit the multipart `model_version` field
+on `POST /predictions` to use the environment default, or provide an approved
+registry version. Admission records the registry version, package ID, and
+manifest SHA-256 together with the queued job. Retries and restarts use that
+same identity. The response's `model_version` continues to identify the
+package. `GET /health/model` reports the configured default and package ID,
+or returns `503` when that selection is unavailable.
+See [ADR 0017](docs/decisions/0017-bounded-multi-model-serving.md).
 
 `ModelPackageLoader` validates both artifact checksums, package-relative paths,
 supported schemas, training/validation split policy, row-aligned archive
@@ -1029,16 +1027,15 @@ frozen ready-to-score package. Missing, malformed, corrupt, test-derived, or
 incompatible inputs raise a specific package error and return no partial
 package.
 
-The first claimed job loads the package lazily. A process-local one-entry cache
-then reuses that exact package for every later job in the worker process;
-requests never reload it. Serving never substitutes mock output, a default
+The worker loads packages lazily and caches up to two validated packages by
+their exact admission identity. Serving never substitutes mock output, a default
 threshold, random weights, regenerated artifacts, or downloaded weights.
 
 For each claimed row, the worker resolves its opaque server-controlled object
 key through the configured image-storage backend, reads the stored bytes,
 applies the shared EXIF/RGB/224x224 bilinear preprocessing contract,
-extracts one frozen ResNet-18 vector, computes the exact configured nearest-
-neighbor distance, and applies the package threshold. The former random mock
+dispatches to the trusted ResNet-18 KNN or PatchCore adapter, and applies the
+selected package threshold. Both adapters use their frozen scoring contract. The former random mock
 and tabular model services are not part of the application or worker path.
 
 `latency_ms` uses `time.perf_counter()` and measures from immediately before

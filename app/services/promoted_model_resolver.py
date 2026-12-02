@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from app.contracts.model_registry import (
     MODEL_REGISTRY_SCHEMA_VERSION,
     ModelCandidate,
+    ModelCandidateV2,
     ModelStage,
 )
 from app.services.model_package_loader import ProductionModelPackage
@@ -19,6 +20,20 @@ from app.services.model_package_loader import ProductionModelPackage
 
 class PromotedModelResolutionError(RuntimeError):
     """Production registry state cannot safely select one model package."""
+
+
+class UnapprovedModelVersionError(PromotedModelResolutionError):
+    """The requested version is not in the environment's approved set."""
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedModelSelection:
+    """Immutable registry candidate identity fixed at job admission."""
+
+    model_version: str
+    package_id: str
+    package_manifest_sha256: str
+    candidate: ModelCandidateV2
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +116,172 @@ class PromotedModelResolver:
     def __init__(self, registry_path: Path, *, repository_root: Path) -> None:
         self.registry_path = registry_path.resolve()
         self.repository_root = repository_root.resolve()
+
+    def resolve_pinned(
+        self, model_version: str, package_id: str, package_manifest_sha256: str
+    ) -> PinnedModelSelection:
+        """Resolve an immutable candidate, including one retired after admission."""
+        if not self.registry_path.is_file():
+            raise PromotedModelResolutionError("Model registry is unavailable.")
+        try:
+            connection = sqlite3.connect(
+                f"{self.registry_path.as_uri()}?mode=ro", uri=True, timeout=1.0
+            )
+            connection.row_factory = sqlite3.Row
+            with connection:
+                connection.execute("BEGIN")
+                metadata = connection.execute(
+                    "SELECT schema_version FROM registry_metadata WHERE singleton = 1"
+                ).fetchone()
+                row = connection.execute(
+                    "SELECT c.package_id, m.metadata_json FROM model_candidates c "
+                    "JOIN registry_candidate_metadata_v2 m ON m.model_version = c.model_version "
+                    "WHERE c.model_version = ?",
+                    (model_version,),
+                ).fetchone()
+                if (
+                    metadata is None
+                    or metadata["schema_version"] != "vddai.model_registry.v2"
+                    or row is None
+                ):
+                    raise PromotedModelResolutionError(
+                        "Pinned candidate is unavailable."
+                    )
+                candidate = ModelCandidateV2.model_validate_json(row["metadata_json"])
+                if (
+                    candidate.model_version != model_version
+                    or candidate.package_id != package_id
+                    or row["package_id"] != package_id
+                    or candidate.package_manifest_sha256 != package_manifest_sha256
+                ):
+                    raise PromotedModelResolutionError(
+                        "Pinned candidate identity is inconsistent."
+                    )
+                path = (
+                    self.repository_root / candidate.package_manifest_path
+                ).resolve()
+                try:
+                    path.relative_to(self.repository_root)
+                except ValueError as exc:
+                    raise PromotedModelResolutionError(
+                        "Pinned manifest escapes artifact root."
+                    ) from exc
+                if _sha256_file(path) != package_manifest_sha256:
+                    raise PromotedModelResolutionError(
+                        "Pinned manifest checksum is invalid."
+                    )
+                return PinnedModelSelection(
+                    model_version, package_id, package_manifest_sha256, candidate
+                )
+        except (sqlite3.Error, ValidationError, OSError) as exc:
+            raise PromotedModelResolutionError(
+                "Pinned registry selection is unreadable."
+            ) from exc
+        finally:
+            if "connection" in locals():
+                connection.close()
+
+    def resolve_for_admission(
+        self, environment: ModelStage, requested_version: str | None = None
+    ) -> PinnedModelSelection:
+        """Select from one validated v2 snapshot without exposing registry details."""
+        if environment not in (ModelStage.STAGING, ModelStage.PRODUCTION):
+            raise PromotedModelResolutionError("Invalid registry environment.")
+        if not self.registry_path.is_file():
+            raise PromotedModelResolutionError("Model registry is unavailable.")
+        try:
+            connection = sqlite3.connect(
+                f"{self.registry_path.as_uri()}?mode=ro", uri=True, timeout=1.0
+            )
+            connection.row_factory = sqlite3.Row
+            with connection:
+                connection.execute("BEGIN")
+                metadata = connection.execute(
+                    "SELECT schema_version FROM registry_metadata WHERE singleton = 1"
+                ).fetchone()
+                default = connection.execute(
+                    "SELECT active_version, rollback_version FROM registry_defaults "
+                    "WHERE environment = ?",
+                    (environment.value,),
+                ).fetchone()
+                approved = connection.execute(
+                    "SELECT a.slot, a.model_version, p.outcome, p.environment AS attempt_environment, "
+                    "p.requested_version FROM registry_approved_versions a "
+                    "LEFT JOIN promotion_attempts p ON p.attempt_id = a.approval_attempt_id "
+                    "WHERE a.environment = ?",
+                    (environment.value,),
+                ).fetchall()
+                if (
+                    metadata is None
+                    or metadata["schema_version"] != "vddai.model_registry.v2"
+                    or default is None
+                ):
+                    raise PromotedModelResolutionError(
+                        "Registry schema or defaults are incompatible."
+                    )
+                versions = [row["model_version"] for row in approved]
+                if (
+                    len(versions) > 2
+                    or len(set(versions)) != len(versions)
+                    or any(
+                        row["slot"] not in (1, 2)
+                        or row["outcome"] != "approved"
+                        or row["attempt_environment"] != environment.value
+                        or row["requested_version"] != row["model_version"]
+                        for row in approved
+                    )
+                    or (
+                        default["active_version"] is not None
+                        and default["active_version"] not in versions
+                    )
+                    or (
+                        default["rollback_version"] is not None
+                        and default["rollback_version"] not in versions
+                    )
+                ):
+                    raise PromotedModelResolutionError(
+                        "Registry approval state is inconsistent."
+                    )
+                selected = (
+                    requested_version
+                    if requested_version is not None
+                    else default["active_version"]
+                )
+                if selected is None:
+                    raise PromotedModelResolutionError(
+                        "Environment has no default model."
+                    )
+                if selected not in versions:
+                    raise UnapprovedModelVersionError("Requested model is unavailable.")
+                row = connection.execute(
+                    "SELECT c.package_id, m.metadata_json FROM model_candidates c "
+                    "JOIN registry_candidate_metadata_v2 m ON m.model_version = c.model_version "
+                    "WHERE c.model_version = ?",
+                    (selected,),
+                ).fetchone()
+                if row is None:
+                    raise PromotedModelResolutionError("Approved candidate is missing.")
+                candidate = ModelCandidateV2.model_validate_json(row["metadata_json"])
+                if (
+                    candidate.model_version != selected
+                    or candidate.package_id != row["package_id"]
+                ):
+                    raise PromotedModelResolutionError(
+                        "Approved candidate identity is inconsistent."
+                    )
+                return PinnedModelSelection(
+                    candidate.model_version,
+                    candidate.package_id,
+                    candidate.package_manifest_sha256,
+                    candidate,
+                )
+        except (sqlite3.Error, ValidationError, OSError) as exc:
+            raise PromotedModelResolutionError(
+                "Model registry is unreadable or incompatible."
+            ) from exc
+        finally:
+            if "connection" in locals():
+                connection.close()
 
     def resolve(self) -> PromotedModelSelection:
         if not self.registry_path.is_file():

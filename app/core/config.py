@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     METRICS_API_PORT: int = Field(default=9108, ge=1024, le=65535)
     METRICS_WORKER_PORT: int = Field(default=9109, ge=1024, le=65535)
     METRICS_QUALITY_REFERENCE_FILE: Path | None = None
+    METRICS_QUALITY_REFERENCE_FILE_2: Path | None = None
 
     MAX_IMAGE_SIZE_MB: int = Field(default=5, ge=1)
     MAX_IMAGE_PIXELS: int = Field(

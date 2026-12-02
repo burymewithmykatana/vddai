@@ -81,3 +81,7 @@ or model promotion is authorized by this ADR.
   avoiding tag or ambient-state deployment drift.
 - The operator owns DNS, GHCR pull access, secret injection, backups, and
   recovery until a separately approved platform architecture changes them.
+
+## Registry v2 amendment
+
+With registry v2, staging resolves its own approved default. Migration preserves the effective production pointer used by v1. A one-shot maintenance profile uses the serving image digest and writes only the registry subtree of the artifact mount. API and worker retain read-only artifact mounts. See [ADR 0017](0017-bounded-multi-model-serving.md).

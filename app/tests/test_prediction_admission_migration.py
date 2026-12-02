@@ -43,7 +43,7 @@ def test_prediction_admission_migration_upgrades_and_downgrades(
         )
     engine.dispose()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "20260821_04")
     upgraded = sa.create_engine(database_url)
     tables = set(sa.inspect(upgraded).get_table_names())
     with upgraded.connect() as connection:
@@ -73,4 +73,4 @@ def test_prediction_admission_migration_upgrades_and_downgrades(
     assert "prediction_admission_control" not in downgraded_tables
     assert tuple(preserved) == (7, 1, "queued")
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "20260821_04")

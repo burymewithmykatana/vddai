@@ -96,3 +96,7 @@ contract. `scripts/validate_immutable_image.py` verifies a locally built image
 ID and its OCI source labels. The hosted workflow verifies the source SHA labels
 before publication, runs the dependency audit, and records the registry digest
 and full immutable reference in the publication-job summary.
+
+## Registry v2 amendment
+
+The immutable application image includes the registry maintenance module for operator-invoked schema and registry operations. See [ADR 0017](0017-bounded-multi-model-serving.md).

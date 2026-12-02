@@ -112,3 +112,7 @@ documents:
     area: decisions
     kind: architecture-decision
     status: accepted
+  - path: docs/decisions/0017-bounded-multi-model-serving.md
+    area: decisions
+    kind: architecture-decision
+    status: accepted

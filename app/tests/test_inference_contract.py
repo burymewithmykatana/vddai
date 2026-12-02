@@ -11,6 +11,7 @@ from app.contracts.inference import (
     SCORE_DIRECTION,
     AnomalyInferenceResult,
     InferencePackageLineage,
+    PatchCoreInferencePackageLineage,
     PredictionFailureCode,
     PredictionLabel,
     classify_anomaly_score,
@@ -74,6 +75,68 @@ def base_prediction_payload() -> dict[str, object]:
         "processing_started_at": None,
         "completed_at": None,
     }
+
+
+def test_patchcore_lineage_is_versioned_and_rejects_invalid_identity() -> None:
+    lineage = {
+        "contract_schema_version": "vddai.production_inference.v2",
+        "schema_version": "vddai.inference_package.patchcore.v2",
+        "package_id": "patchcore-test",
+        "registry_model_version": "patchcore-test-0123456789ab",
+        "package_manifest_sha256": "sha256:" + "a" * 64,
+        "preprocessing_schema_version": PREPROCESSING_SCHEMA_VERSION,
+        "dataset_name": "MVTec AD",
+        "dataset_category": "tile",
+        "dataset_version": "dataset-v1",
+        "manifest_fingerprint": "sha256:" + "b" * 64,
+        "candidate_id": "sha256:" + "c" * 64,
+        "weights_source_revision": "d" * 40,
+        "weights_sha256": "sha256:" + "e" * 64,
+        "feature_layers": ["layer2", "layer3"],
+        "feature_dimension": 384,
+        "patch_grid": [28, 28],
+        "bank_sha256": "sha256:" + "f" * 64,
+        "bank_schema_version": "vddai.patchcore.bank.v1",
+        "training_sample_count": 184,
+        "coreset_parameters": {"capacity": 1024},
+        "scorer_distance": "euclidean",
+        "scorer_aggregation": "maximum_patch_distance_with_support_reweighting",
+        "support_neighbors": 9,
+        "threshold_policy": "normal_validation_quantile",
+        "threshold_quantile": 0.95,
+        "threshold_value": 2.0,
+        "validation_artifact_sha256": "sha256:" + "1" * 64,
+    }
+    parsed = PatchCoreInferencePackageLineage.model_validate(lineage)
+    assert parsed.model_dump(mode="json") == lineage
+    now = datetime.now()
+    payload = base_prediction_payload()
+    payload.update(
+        status=PredictionStatus.COMPLETED,
+        predicted_label=PredictionLabel.NORMAL,
+        anomaly_score=2.0,
+        threshold=2.0,
+        model_version=parsed.package_id,
+        model_lineage=lineage,
+        latency_ms=1,
+        processing_started_at=now,
+        completed_at=now,
+    )
+    payload["created_at"] = now
+    read = PredictionRead.model_validate(payload).model_dump(mode="json")
+    assert read["model_version"] == parsed.package_id
+    assert (
+        read["model_lineage"]["schema_version"]
+        == "vddai.inference_package.patchcore.v2"
+    )
+    with pytest.raises(ValidationError):
+        PatchCoreInferencePackageLineage.model_validate(
+            {**lineage, "bank_sha256": "bad"}
+        )
+    with pytest.raises(ValidationError):
+        PatchCoreInferencePackageLineage.model_validate(
+            {**lineage, "private_path": "/secret"}
+        )
 
 
 def test_online_input_contract_is_exact_and_versioned() -> None:

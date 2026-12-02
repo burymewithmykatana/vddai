@@ -331,3 +331,28 @@ def test_cached_package_initializes_once_per_process(
     assert second is loaded_package
     assert load_calls == 1
     reset_model_package_cache_for_tests()
+
+
+@pytest.mark.parametrize("target", ["manifest_path", "threshold_path", "features_path"])
+def test_consumes_only_snapshot_when_path_replaced_after_read(
+    tmp_path, monkeypatch, target
+):
+    fixture = write_package_fixture(tmp_path)
+    expected = create_loader(fixture).load()
+    original_read = model_package_loader._read_artifact
+    calls = []
+
+    def replace_after_read(path, **kwargs):
+        data = original_read(path, **kwargs)
+        if path == getattr(fixture, target):
+            path.write_bytes(b"unverified replacement")
+            calls.append(path)
+        return data
+
+    monkeypatch.setattr(model_package_loader, "_read_artifact", replace_after_read)
+    actual = create_loader(fixture).load()
+    assert actual.lineage == expected.lineage
+    assert actual.scorer.score(
+        np.zeros((1, 512), dtype=np.float32)
+    ) == expected.scorer.score(np.zeros((1, 512), dtype=np.float32))
+    assert len(calls) == 1

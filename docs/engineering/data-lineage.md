@@ -491,3 +491,13 @@ scoring revision.
 PatchCore is an offline candidate. The existing ResNet-18 KNN package remains
 the serving path. Registration, promotion, and a serving-contract change each
 require their respective approved workflow.
+
+## Admission-time model lineage
+
+Registry v2 records the selected registry version, package ID, and manifest
+SHA-256 when the prediction enters the queue. These fields remain fixed across
+retries, worker restarts, and default changes. Historical terminal records
+retain their original lineage. Baseline results keep the v1 contract. PatchCore
+uses `vddai.inference_package.patchcore.v2` with the sealed candidate, bank,
+weights and calibration identities. Compare quality scores within the same
+package and lineage. See [ADR 0017](../decisions/0017-bounded-multi-model-serving.md).

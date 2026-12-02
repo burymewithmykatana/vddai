@@ -25,7 +25,14 @@ def test_docker_context_excludes_development_and_runtime_state() -> None:
         (REPOSITORY_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
     )
 
-    assert {"app/tests", "docs", "scripts", "artifacts", "uploads"} <= ignored
+    assert {
+        "app/tests",
+        "docs",
+        "scripts/*",
+        "!scripts/registry_maintenance.py",
+        "artifacts",
+        "uploads",
+    } <= ignored
 
 
 def test_immutable_compose_uses_one_image_without_source_substitution() -> None:
