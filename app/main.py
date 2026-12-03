@@ -1,12 +1,13 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
 from app.core.logging import guard_service_startup, setup_logging
 
 with guard_service_startup("api"):
     from app.api.request_logging import RequestLoggingMiddleware
-    from app.api.routes import auth, health, prediction
+    from app.api.routes import auth, demo, health, models, prediction
     from app.core.config import settings
     from app.db.init_db import init_db
     from app.db.session import SessionLocal
@@ -45,3 +46,10 @@ def root():
 app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(prediction.router)
+app.include_router(models.router)
+app.include_router(demo.router)
+app.mount(
+    "/demo/assets",
+    StaticFiles(directory=demo.DEMO_DIRECTORY / "assets"),
+    name="demo-assets",
+)

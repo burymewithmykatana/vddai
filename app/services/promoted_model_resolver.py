@@ -1,9 +1,11 @@
-"""Read-only resolution of the one explicitly promoted production candidate."""
+"""Read-only resolution of approved serving candidates."""
 
 from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -185,16 +187,45 @@ class PromotedModelResolver:
         self, environment: ModelStage, requested_version: str | None = None
     ) -> PinnedModelSelection:
         """Select from one validated v2 snapshot without exposing registry details."""
+        with self._approved_snapshot(environment) as (connection, default, versions):
+            selected = requested_version if requested_version is not None else default
+            if selected is None:
+                raise PromotedModelResolutionError("Environment has no default model.")
+            if selected not in versions:
+                raise UnapprovedModelVersionError("Requested model is unavailable.")
+            candidate = self._read_approved_candidate(connection, selected)
+            return PinnedModelSelection(
+                candidate.model_version,
+                candidate.package_id,
+                candidate.package_manifest_sha256,
+                candidate,
+            )
+
+    def list_approved_models(
+        self, environment: ModelStage
+    ) -> tuple[str | None, list[ModelCandidateV2]]:
+        """Read the default and approved candidate metadata in registry slot order."""
+        with self._approved_snapshot(environment) as (connection, default, versions):
+            return default, [
+                self._read_approved_candidate(connection, version)
+                for version in versions
+            ]
+
+    @contextmanager
+    def _approved_snapshot(
+        self, environment: ModelStage
+    ) -> Iterator[tuple[sqlite3.Connection, str | None, list[str]]]:
         if environment not in (ModelStage.STAGING, ModelStage.PRODUCTION):
             raise PromotedModelResolutionError("Invalid registry environment.")
         if not self.registry_path.is_file():
             raise PromotedModelResolutionError("Model registry is unavailable.")
         try:
-            connection = sqlite3.connect(
-                f"{self.registry_path.as_uri()}?mode=ro", uri=True, timeout=1.0
-            )
-            connection.row_factory = sqlite3.Row
-            with connection:
+            with closing(
+                sqlite3.connect(
+                    f"{self.registry_path.as_uri()}?mode=ro", uri=True, timeout=1.0
+                )
+            ) as connection, connection:
+                connection.row_factory = sqlite3.Row
                 connection.execute("BEGIN")
                 metadata = connection.execute(
                     "SELECT schema_version FROM registry_metadata WHERE singleton = 1"
@@ -208,7 +239,7 @@ class PromotedModelResolver:
                     "SELECT a.slot, a.model_version, p.outcome, p.environment AS attempt_environment, "
                     "p.requested_version FROM registry_approved_versions a "
                     "LEFT JOIN promotion_attempts p ON p.attempt_id = a.approval_attempt_id "
-                    "WHERE a.environment = ?",
+                    "WHERE a.environment = ? ORDER BY a.slot",
                     (environment.value,),
                 ).fetchall()
                 if (
@@ -242,46 +273,33 @@ class PromotedModelResolver:
                     raise PromotedModelResolutionError(
                         "Registry approval state is inconsistent."
                     )
-                selected = (
-                    requested_version
-                    if requested_version is not None
-                    else default["active_version"]
-                )
-                if selected is None:
-                    raise PromotedModelResolutionError(
-                        "Environment has no default model."
-                    )
-                if selected not in versions:
-                    raise UnapprovedModelVersionError("Requested model is unavailable.")
-                row = connection.execute(
-                    "SELECT c.package_id, m.metadata_json FROM model_candidates c "
-                    "JOIN registry_candidate_metadata_v2 m ON m.model_version = c.model_version "
-                    "WHERE c.model_version = ?",
-                    (selected,),
-                ).fetchone()
-                if row is None:
-                    raise PromotedModelResolutionError("Approved candidate is missing.")
-                candidate = ModelCandidateV2.model_validate_json(row["metadata_json"])
-                if (
-                    candidate.model_version != selected
-                    or candidate.package_id != row["package_id"]
-                ):
-                    raise PromotedModelResolutionError(
-                        "Approved candidate identity is inconsistent."
-                    )
-                return PinnedModelSelection(
-                    candidate.model_version,
-                    candidate.package_id,
-                    candidate.package_manifest_sha256,
-                    candidate,
-                )
+                yield connection, default["active_version"], versions
         except (sqlite3.Error, ValidationError, OSError) as exc:
             raise PromotedModelResolutionError(
                 "Model registry is unreadable or incompatible."
             ) from exc
-        finally:
-            if "connection" in locals():
-                connection.close()
+
+    @staticmethod
+    def _read_approved_candidate(
+        connection: sqlite3.Connection, version: str
+    ) -> ModelCandidateV2:
+        row = connection.execute(
+            "SELECT c.package_id, m.metadata_json FROM model_candidates c "
+            "JOIN registry_candidate_metadata_v2 m ON m.model_version = c.model_version "
+            "WHERE c.model_version = ?",
+            (version,),
+        ).fetchone()
+        if row is None:
+            raise PromotedModelResolutionError("Approved candidate is missing.")
+        candidate = ModelCandidateV2.model_validate_json(row["metadata_json"])
+        if (
+            candidate.model_version != version
+            or candidate.package_id != row["package_id"]
+        ):
+            raise PromotedModelResolutionError(
+                "Approved candidate identity is inconsistent."
+            )
+        return candidate
 
     def resolve(self) -> PromotedModelSelection:
         if not self.registry_path.is_file():

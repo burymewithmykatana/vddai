@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VDDAI | Model catalog</title>
+  <link rel="stylesheet" href="/demo/assets/demo.css">
+  <script src="/demo/assets/demo.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-content">
+      <span class="wordmark">VDDAI</span>
+      <button id="sign-out" class="secondary" type="button" hidden>Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="sign-in-view" class="panel" aria-labelledby="sign-in-heading">
+      <h1 id="sign-in-heading">Sign in</h1>
+      <p>Sign in to view the models approved for this environment.</p>
+      <form id="sign-in-form" method="post">
+        <label for="email">Email</label>
+        <input id="email" type="email" autocomplete="username" required>
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" required>
+        <button id="sign-in" type="submit" disabled>Sign in</button>
+      </form>
+      <p id="sign-in-status" class="status" role="status"></p>
+      <noscript><p>Enable JavaScript to sign in and view the catalog.</p></noscript>
+    </section>
+
+    <section id="catalog-view" class="panel" aria-labelledby="catalog-heading" hidden>
+      <div class="catalog-header">
+        <h1 id="catalog-heading" tabindex="-1">Model catalog</h1>
+        <button id="refresh" class="secondary" type="button">Refresh catalog</button>
+      </div>
+      <label for="model-select">Model</label>
+      <select id="model-select" disabled>
+        <option value="">Select a model</option>
+      </select>
+      <p id="catalog-status" class="status" role="status"></p>
+      <dl id="model-details" hidden>
+        <div>
+          <dt>Model family</dt>
+          <dd id="model-family"></dd>
+        </div>
+        <div>
+          <dt>Dataset category</dt>
+          <dd id="dataset-category"></dd>
+        </div>
+        <div>
+          <dt>Registry version</dt>
+          <dd id="registry-version" class="identifier"></dd>
+        </div>
+        <div>
+          <dt>Package ID</dt>
+          <dd id="package-id" class="identifier"></dd>
+        </div>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>
