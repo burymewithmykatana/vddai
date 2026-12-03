@@ -738,3 +738,39 @@ and `--expected-manifest-sha256`. Set `--expected-default-model-version`
 and `--expected-default-package-id` to verify the environment default
 through health checks independently of the submitted model. Keep the
 same evidence reservation and reconciliation steps as the default probe.
+
+## R2-01 demo and model catalog
+
+The same-origin `/demo` uses the existing `POST /auth/login` and reads
+`GET /models` with the resulting Bearer token. Reloading or signing out clears
+the in-memory session and selection. A catalog `401` or `403` also clears the
+session and returns focus to sign-in. Responses from requests started before
+sign-out cannot update the next session.
+
+`GET /models` requires an active account. It reads one read-only snapshot of
+the v2 registry at `MODEL_REGISTRY_PATH`. The shared serving-environment mapping
+uses staging approvals in `staging` and production approvals in `production`,
+`development`, and `test`. The result contains `default_registry_version` and
+up to two `models` in registry slot order. Each entry contains
+`registry_model_version`, `model_family`, `package_id`, and `dataset_category`.
+An unset default is represented by `null`. An empty approval set returns an
+empty list.
+
+Use the registry version as the selection identifier. Prediction results use
+the package ID as `model_version`. Catalog data reflects approval at the time
+of the read. Prediction admission performs its own checks and pins the result
+of that resolution. When the catalog is refreshed, the demo retains a selection
+while it remains approved and clears it if approval disappeared.
+
+A successful catalog read and a registry failure both send
+`Cache-Control: no-store`. Missing, unreadable, or inconsistent registry state
+returns `503` with `model_catalog_unavailable`. The demo displays a generic
+error and offers a refresh. The current-user dependency returns `401` for
+missing or invalid credentials and `403` for an inactive account.
+
+Independent QA `VDDAI-R2-01-QA-2026-12-03` exercised keyboard and narrow-screen
+navigation, ordinary and internationalized email sign-in, expiry and inactive
+sessions, delayed responses across sign-out, snapshot consistency, and admission
+identity after a default change. This evidence covers the disposable QA
+environment. Immutable staging validation is a separate release gate.
+[Independent re-review](../reviews/2026-12-03-r2-01-demo-catalog-r2.md)
