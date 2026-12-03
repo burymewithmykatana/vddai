@@ -384,6 +384,10 @@ def smoke_staging(
     fixture_file: str | None = None,
     fixture_sha256: str | None = None,
     run_id: str | None = None,
+    select_model: bool = False,
+    expected_default_model_version: str | None = None,
+    expected_default_package_id: str | None = None,
+    expected_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     evidence = _new_evidence(run_id or uuid.uuid4().hex)
     try:
@@ -395,6 +399,22 @@ def smoke_staging(
             for value in (expected_model_version, expected_package_id)
         ):
             raise StagingSmokeError("invalid_expected_identity")
+        explicit_expectations = (
+            expected_default_model_version,
+            expected_default_package_id,
+            expected_manifest_sha256,
+        )
+        if select_model:
+            if not all(
+                isinstance(value, str) and IDENTITY.fullmatch(value)
+                for value in explicit_expectations[:2]
+            ) or not (
+                isinstance(expected_manifest_sha256, str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", expected_manifest_sha256)
+            ):
+                raise StagingSmokeError("invalid_explicit_model_expectations")
+        elif any(value is not None for value in explicit_expectations):
+            raise StagingSmokeError("explicit_model_selection_required")
         if (
             isinstance(timeout_seconds, bool)
             or not math.isfinite(timeout_seconds)
@@ -437,8 +457,9 @@ def smoke_staging(
                 service=client.request("GET", "/health", 200),
                 database=client.request("GET", "/health/db", 200),
                 model=client.request("GET", "/health/model", 200),
-                expected_model_version=expected_model_version,
-                expected_package_id=expected_package_id,
+                expected_model_version=expected_default_model_version
+                or expected_model_version,
+                expected_package_id=expected_default_package_id or expected_package_id,
             )
 
         stage("health")
@@ -454,7 +475,8 @@ def smoke_staging(
         passed("authentication")
         stage("upload_queue")
         body, media_type = _multipart_image_body(
-            image_bytes if image_bytes is not None else _create_probe_image()
+            image_bytes if image_bytes is not None else _create_probe_image(),
+            model_version=expected_model_version if select_model else None,
         )
         try:
             _reserve_pending(pending)
@@ -528,6 +550,14 @@ def smoke_staging(
             if payload["status"] == "completed":
                 if payload["model_version"] != expected_package_id:
                     raise StagingSmokeError("result_package_mismatch")
+                if select_model:
+                    lineage = payload["model_lineage"]
+                    if (
+                        lineage.get("registry_model_version") != expected_model_version
+                        or lineage.get("package_manifest_sha256")
+                        != expected_manifest_sha256
+                    ):
+                        raise StagingSmokeError("result_selection_lineage_mismatch")
                 break
             if payload["status"] not in {"queued", "processing"}:
                 raise StagingSmokeError("prediction_not_successful")
@@ -701,6 +731,14 @@ def main() -> int:
     parser.add_argument(
         "--expected-package-id", default=os.environ.get("VDDAI_EXPECTED_PACKAGE_ID", "")
     )
+    parser.add_argument(
+        "--select-model",
+        action="store_true",
+        help="Explicitly submit the expected registry version and verify its lineage.",
+    )
+    parser.add_argument("--expected-default-model-version")
+    parser.add_argument("--expected-default-package-id")
+    parser.add_argument("--expected-manifest-sha256")
     parser.add_argument("--timeout-seconds", type=float, default=120)
     parser.add_argument(
         "--allow-staging-test-data",
@@ -768,6 +806,10 @@ def main() -> int:
                         fixture_file=args.fixture_file,
                         fixture_sha256=args.fixture_sha256,
                         run_id=evidence["run_id"],
+                        select_model=args.select_model,
+                        expected_default_model_version=args.expected_default_model_version,
+                        expected_default_package_id=args.expected_default_package_id,
+                        expected_manifest_sha256=args.expected_manifest_sha256,
                     )
                 )
                 cancellation_stage = "report"

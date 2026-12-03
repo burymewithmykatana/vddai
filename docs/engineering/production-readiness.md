@@ -728,3 +728,13 @@ running `run --rm maintenance scripts.registry_maintenance resume`. Keep
 admission paused on ambiguous results. Registry mutations require separate human
 approval and an auditable maintenance operation.
 See [ADR 0017](../decisions/0017-bounded-multi-model-serving.md).
+
+
+### Explicit model verification
+
+For a registry v2 smoke run that targets a specific approved model, use
+`--select-model` with `--expected-model-version`, `--expected-package-id`
+and `--expected-manifest-sha256`. Set `--expected-default-model-version`
+and `--expected-default-package-id` to verify the environment default
+through health checks independently of the submitted model. Keep the
+same evidence reservation and reconciliation steps as the default probe.

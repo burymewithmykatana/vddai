@@ -134,7 +134,9 @@ def _create_probe_image() -> bytes:
     return buffer.getvalue()
 
 
-def _multipart_image_body(image_bytes: bytes) -> tuple[bytes, str]:
+def _multipart_image_body(
+    image_bytes: bytes, *, model_version: str | None = None
+) -> tuple[bytes, str]:
     boundary = f"vddai-w6-{uuid.uuid4().hex}"
     body = (
         f"--{boundary}\r\n"
@@ -142,6 +144,12 @@ def _multipart_image_body(image_bytes: bytes) -> tuple[bytes, str]:
         "Content-Type: image/png\r\n\r\n"
     ).encode("ascii")
     body += image_bytes
+    if model_version is not None:
+        body += (
+            f"\r\n--{boundary}\r\n"
+            'Content-Disposition: form-data; name="model_version"\r\n\r\n'
+            f"{model_version}"
+        ).encode("ascii")
     body += f"\r\n--{boundary}--\r\n".encode("ascii")
     return body, f"multipart/form-data; boundary={boundary}"
 

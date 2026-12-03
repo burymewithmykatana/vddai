@@ -77,8 +77,8 @@ def base_prediction_payload() -> dict[str, object]:
     }
 
 
-def test_patchcore_lineage_is_versioned_and_rejects_invalid_identity() -> None:
-    lineage = {
+def valid_patchcore_lineage() -> dict:
+    return {
         "contract_schema_version": "vddai.production_inference.v2",
         "schema_version": "vddai.inference_package.patchcore.v2",
         "package_id": "patchcore-test",
@@ -107,6 +107,10 @@ def test_patchcore_lineage_is_versioned_and_rejects_invalid_identity() -> None:
         "threshold_value": 2.0,
         "validation_artifact_sha256": "sha256:" + "1" * 64,
     }
+
+
+def test_patchcore_lineage_is_versioned_and_rejects_invalid_identity() -> None:
+    lineage = valid_patchcore_lineage()
     parsed = PatchCoreInferencePackageLineage.model_validate(lineage)
     assert parsed.model_dump(mode="json") == lineage
     now = datetime.now()

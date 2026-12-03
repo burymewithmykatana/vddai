@@ -19,7 +19,11 @@ from PIL import Image
 import pytest
 
 from scripts import smoke_staging as smoke
-from app.tests.test_inference_contract import base_prediction_payload, valid_lineage
+from app.tests.test_inference_contract import (
+    base_prediction_payload,
+    valid_lineage,
+    valid_patchcore_lineage,
+)
 
 ARGS = dict(
     base_url="https://staging.example.com",
@@ -201,6 +205,46 @@ def scenario(monkeypatch, tmp_path):
     return scenario
 
 
+@pytest.mark.parametrize("manifest_matches", [True, False])
+def test_explicit_selection_preserves_default_health(scenario, manifest_matches):
+    lineage = valid_patchcore_lineage()
+    scenario.result.update(model_version=lineage["package_id"], model_lineage=lineage)
+    evidence = smoke.smoke_staging(
+        **{
+            **scenario.args,
+            "expected_model_version": lineage["registry_model_version"],
+            "expected_package_id": lineage["package_id"],
+        },
+        select_model=True,
+        expected_default_model_version=ARGS["expected_model_version"],
+        expected_default_package_id=ARGS["expected_package_id"],
+        expected_manifest_sha256=(
+            lineage["package_manifest_sha256"]
+            if manifest_matches
+            else "sha256:" + "0" * 64
+        ),
+    )
+    assert (
+        b'name="model_version"\r\n\r\n' + lineage["registry_model_version"].encode()
+        in scenario.upload_body
+    )
+    if manifest_matches:
+        assert evidence["verdict"] == "PASS"
+        assert scenario.health_count == 2
+        assert evidence["observed_package_id"] == lineage["package_id"]
+    else:
+        assert evidence["error_code"] == "result_selection_lineage_mismatch"
+        assert evidence["cleanup_status"] == "pending"
+
+
+def test_explicit_selection_requires_health_and_manifest_expectations(scenario):
+    evidence = smoke.smoke_staging(**scenario.args, select_model=True)
+    assert evidence["stage"] == "preflight"
+    assert evidence["error_code"] == "invalid_explicit_model_expectations"
+    assert scenario.calls == []
+    assert not scenario.pending.exists()
+
+
 def test_complete_flow_checks_ownership_persistence_and_final_identity(scenario):
     evidence = smoke.smoke_staging(**scenario.args)
     assert evidence["verdict"] == "PASS"
@@ -208,6 +252,7 @@ def test_complete_flow_checks_ownership_persistence_and_final_identity(scenario)
     assert evidence["cleanup_status"] == "pending"
     assert re.fullmatch(r"sha256:[a-f0-9]{64}", evidence["result_sha256"])
     assert len(evidence["passed_stages"]) == 7
+    assert b'name="model_version"' not in scenario.upload_body
     assert ("GET", "/predictions/1", 404) in scenario.calls
     assert ("GET", "/predictions/0", 404) in scenario.calls
     assert scenario.reads == 2 and scenario.health_count == 2
