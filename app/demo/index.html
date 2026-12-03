@@ -21,7 +21,9 @@
       <p>Sign in to view the models approved for this environment.</p>
       <form id="sign-in-form" method="post">
         <label for="email">Email</label>
-        <input id="email" type="email" autocomplete="username" required>
+        <!-- The server also accepts internationalized email addresses. -->
+        <input id="email" type="text" inputmode="email" autocomplete="username"
+               autocapitalize="none" spellcheck="false" required>
         <label for="password">Password</label>
         <input id="password" type="password" autocomplete="current-password" required>
         <button id="sign-in" type="submit" disabled>Sign in</button>

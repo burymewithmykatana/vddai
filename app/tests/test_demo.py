@@ -1,3 +1,5 @@
+import re
+
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -27,3 +29,16 @@ def test_demo_serves_same_origin_shell_and_assets():
     documented_paths = client.get("/openapi.json").json()["paths"]
     assert "/models" in documented_paths
     assert "/demo" not in documented_paths
+
+
+def test_demo_email_field_defers_address_validation_to_login():
+    client = TestClient(app)
+    shell = client.get("/demo")
+
+    assert shell.status_code == 200
+    field = re.search(r'<input\b[^>]*\bid="email"[^>]*>', shell.text)
+    assert field is not None
+    assert 'type="text"' in field[0]
+    assert 'inputmode="email"' in field[0]
+    assert 'autocomplete="username"' in field[0]
+    assert re.search(r"\brequired\b", field[0])
