@@ -304,8 +304,15 @@ uvicorn app.main:app --reload
 Development endpoints:
 
 - API: `http://localhost:8000`
+- Demo and model catalog: `http://localhost:8000/demo`
 - OpenAPI documentation: `http://localhost:8000/docs`
 - Health endpoint: `http://localhost:8000/health`
+
+Open the demo and sign in with an active account on that API instance. Select
+an approved model to see its family, dataset category, registry version, and
+package ID. The browser keeps the session in page memory and clears it on sign-out
+or reload. API clients can read the same catalog with a Bearer token.
+See the [demo and model catalog contract](docs/engineering/production-readiness.md#r2-01-demo-and-model-catalog).
 
 ### 6. Run tests
 
