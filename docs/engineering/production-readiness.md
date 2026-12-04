@@ -774,3 +774,46 @@ sessions, delayed responses across sign-out, snapshot consistency, and admission
 identity after a default change. This evidence covers the disposable QA
 environment. Immutable staging validation is a separate release gate.
 [Independent re-review](../reviews/2026-12-03-r2-01-demo-catalog-r2.md)
+
+## R2-02 prediction demo
+
+The same-origin demo submits an `image` and its selected registry
+`model_version` to the existing authenticated multipart `POST /predictions`
+route. The server validates image content and size and returns HTTP `202`
+with a `prediction_id` after admitting the job. The demo enables submission
+when the catalog has a configured default and the user has chosen an
+approved model and an image. An unset default leaves the catalog and history
+available, and prediction admission returns the existing safe `503` for
+eligible requests with either an omitted or explicit model selection. The
+rejection creates no job and uses the existing cleanup for the stored upload.
+The operator can validate an approved candidate before setting the first
+default through registry maintenance.
+
+The demo follows one job through the authenticated `GET /predictions/{id}`
+route. It checks queued or processing jobs at two-second intervals, one
+request at a time. The automatic window is two minutes. **Refresh status**
+resumes checks when the window ends or a recoverable read fails. If an upload
+response is lost, the demo directs the user to history to check whether a job
+was created before resubmitting.
+
+The `completed` and `needs_review` states show the persisted package ID,
+anomaly score, decision threshold, and label. The score is an anomaly
+distance. A terminal `failed` state shows a generic message, with the API's
+stable `inference_failed` code available to clients. An unavailable model
+selection prompts a fresh catalog read and a new selection.
+
+The history panel uses `GET /predictions?owner_only=true` with bounded
+newest-first pages. The filter applies to the active account before sorting
+and paging, including when that account is an administrator. When a terminal
+job update makes a pending history result stale, the demo re-reads the same
+requested page. Sign-out or a protected `401` or `403` clears the upload,
+prediction, and history state. Late responses from the previous session are
+discarded.
+
+Independent QA `VDDAI-R2-02-QA-2026-12-04` verified actual upload and worker
+completion through the demo, failure handling, timeout recovery, a lost
+response after a successful submission, second-page reconciliation,
+account isolation, and admission identity after a default change. These
+checks used disposable local services. Immutable staging validation is a
+separate release gate.
+[Independent re-review](../reviews/2026-12-03-r2-02-prediction-demo-r2.md)
