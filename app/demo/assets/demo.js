@@ -109,15 +109,17 @@ function showCatalog(catalog, previousSelection) {
   }
 }
 
-async function authenticatedRequest(path, { method = "GET", body, signal }) {
+async function authenticatedRequest(path, { method = "GET", body, headers, signal }) {
   const session = activeSession;
   if (!session) {
     return null;
   }
+  const requestHeaders = new Headers(headers);
+  requestHeaders.set("Authorization", "Bearer " + session.token);
   const response = await fetch(path, {
     method,
     body,
-    headers: { Authorization: "Bearer " + session.token },
+    headers: requestHeaders,
     cache: "no-store",
     redirect: "error",
     signal,

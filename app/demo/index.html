@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VDDAI | Visual inspection</title>
   <link rel="stylesheet" href="/demo/assets/demo.css">
+  <script src="/demo/assets/feedback.js" defer></script>
   <script src="/demo/assets/predictions.js" defer></script>
   <script src="/demo/assets/demo.js" defer></script>
 </head>
@@ -82,7 +83,7 @@
         <button id="refresh-job" class="secondary" type="button" hidden>Refresh status</button>
         <dl id="job-result" hidden>
           <div>
-            <dt>Result</dt>
+            <dt>Model result</dt>
             <dd id="job-label"></dd>
           </div>
           <div>
@@ -98,6 +99,21 @@
             <dd id="job-package" class="identifier"></dd>
           </div>
         </dl>
+        <section id="prediction-feedback" aria-labelledby="feedback-heading" hidden>
+          <h3 id="feedback-heading" tabindex="-1">Human feedback</h3>
+          <p id="feedback-status" class="status" role="status"></p>
+          <form id="feedback-form" method="post" hidden>
+            <label for="feedback-label">Your label</label>
+            <select id="feedback-label" aria-describedby="feedback-limit" required>
+              <option value="">Choose a label</option>
+              <option value="normal">Normal</option>
+              <option value="anomalous">Anomalous</option>
+            </select>
+            <p id="feedback-limit" class="hint">You can save one label per prediction.</p>
+            <button id="submit-feedback" type="submit">Save feedback</button>
+          </form>
+          <button id="refresh-feedback" class="secondary" type="button" hidden>Check feedback</button>
+        </section>
       </section>
 
       <section class="panel" aria-labelledby="history-heading">

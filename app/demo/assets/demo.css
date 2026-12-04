@@ -192,6 +192,17 @@ dd {
 
 #refresh-job { margin-top: 0.75rem; }
 
+#prediction-feedback {
+  border-top: 1px solid var(--control-border);
+  margin-top: 1.25rem;
+  padding-top: 1.25rem;
+}
+
+#feedback-heading { margin: 0; }
+
+#feedback-form,
+#refresh-feedback { margin-top: 0.75rem; }
+
 .history-list {
   display: grid;
   gap: 0.5rem;

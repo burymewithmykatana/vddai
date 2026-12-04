@@ -4,6 +4,7 @@ from app.models.prediction_admission import (
     PredictionAdmissionControl,
     PredictionRequestRateWindow,
 )
+from app.models.prediction_feedback import PredictionFeedback
 
 __all__ = [
     "User",
@@ -11,4 +12,5 @@ __all__ = [
     "PredictionStatus",
     "PredictionAdmissionControl",
     "PredictionRequestRateWindow",
+    "PredictionFeedback",
 ]

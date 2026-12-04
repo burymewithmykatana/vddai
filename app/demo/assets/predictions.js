@@ -11,6 +11,7 @@ function createPredictionDemo(request, refreshModelCatalog) {
   const jobStatus = document.getElementById("job-status");
   const jobRefresh = document.getElementById("refresh-job");
   const jobResult = document.getElementById("job-result");
+  const feedback = createPredictionFeedback(request);
   const resultFields = new Map([
     ["predicted_label", document.getElementById("job-label")],
     ["anomaly_score", document.getElementById("job-score")],
@@ -127,6 +128,7 @@ function createPredictionDemo(request, refreshModelCatalog) {
   }
 
   function stopFollowingJob() {
+    feedback.clear();
     if (job) {
       clearTimeout(job.timer);
       job.request?.abort();
@@ -176,6 +178,7 @@ function createPredictionDemo(request, refreshModelCatalog) {
       }
       jobResult.hidden = false;
       jobStatus.textContent = status === "completed" ? "Inspection completed." : "Inspection needs review.";
+      feedback.open(current.id);
     } else {
       throw new Error("Unknown prediction status.");
     }

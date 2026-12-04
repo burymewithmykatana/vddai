@@ -817,3 +817,50 @@ account isolation, and admission identity after a default change. These
 checks used disposable local services. Immutable staging validation is a
 separate release gate.
 [Independent re-review](../reviews/2026-12-03-r2-02-prediction-demo-r2.md)
+
+## R2-03 human feedback and usability
+
+Use a running local API and prediction worker, a migrated application
+database, an active account, and a model available in the demo catalog.
+
+1. Open `/demo`, sign in, and select an approved model for the environment.
+2. Choose a supported inspection image and activate **Submit prediction**.
+   A malformed image or an upload over the configured size limit shows a
+   validation message. Choose a valid image to continue.
+3. Wait for **Completed** or **Needs review**. Confirm the model result,
+   anomaly score, decision threshold, and model package ID.
+4. Under **Human feedback**, tab to **Your label** and choose **Normal** or
+   **Anomalous**, then activate **Save feedback**. The saved label appears
+   under **Human feedback** alongside the original model result. If the
+   demo cannot confirm the save, use **Check feedback** or retry the same label.
+5. Open the same prediction from history to confirm the saved label.
+   Sign out to clear the browser session. An expired session also returns to
+   sign-in when the API rejects the next authenticated request.
+
+An active owner can read or submit feedback with authenticated
+`GET /predictions/{prediction_id}/feedback` and
+`PUT /predictions/{prediction_id}/feedback`. GET returns `200` with `null`
+or the saved record. PUT accepts a JSON object containing a single `label`
+with the value `normal` or `anomalous`. It returns `200` with
+`prediction_id`, `label`, and `submitted_at` in timezone-naive UTC.
+Retrying the saved label returns the original record. Attempting to change
+the label or requesting feedback on an unfinished or failed owned prediction
+returns `409`. Absent and other-owner records return the same `404`,
+including for administrators. Database failures on these routes return a
+generic `503`. Successful feedback responses use `Cache-Control: no-store`.
+
+Revision `20261204_06` adds the feedback table. Apply the usual
+`alembic upgrade head` before serving the updated demo. Existing predictions
+keep their result and lineage, and show empty feedback until the owner
+submits a label. The downgrade refuses to drop a populated feedback table.
+The demo supports one immutable label per successful owned prediction.
+Feedback is stored for review and has no automatic retraining path.
+[ADR 0018](../decisions/0018-owner-prediction-feedback.md)
+
+Independent QA verified the walkthrough in desktop Chrome at a 320 CSS px
+viewport using synthetic accounts, images, and model packages. It also
+verified late save responses across job and account changes, invalid and
+oversized images, token expiry, and PostgreSQL persistence and migration
+behavior. Physical mobile devices, assistive technology, and live HTTPS
+were outside this local verification.
+[Independent re-review](../reviews/2026-12-04-r2-03-feedback-r2.md)
