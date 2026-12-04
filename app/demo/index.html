@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>VDDAI | Model catalog</title>
+  <title>VDDAI | Visual inspection</title>
   <link rel="stylesheet" href="/demo/assets/demo.css">
+  <script src="/demo/assets/predictions.js" defer></script>
   <script src="/demo/assets/demo.js" defer></script>
 </head>
 <body>
@@ -18,7 +19,7 @@
   <main>
     <section id="sign-in-view" class="panel" aria-labelledby="sign-in-heading">
       <h1 id="sign-in-heading">Sign in</h1>
-      <p>Sign in to view the models approved for this environment.</p>
+      <p>Sign in to inspect images and view your prediction history.</p>
       <form id="sign-in-form" method="post">
         <label for="email">Email</label>
         <!-- The server also accepts internationalized email addresses. -->
@@ -61,6 +62,57 @@
         </div>
       </dl>
     </section>
+
+    <div id="prediction-view" hidden>
+      <section class="panel" aria-labelledby="upload-heading">
+        <h2 id="upload-heading">Inspect an image</h2>
+        <form id="prediction-form" method="post" enctype="multipart/form-data">
+          <label for="prediction-image">Image</label>
+          <input id="prediction-image" type="file" accept="image/jpeg,image/png,image/webp"
+                 aria-describedby="image-formats" required>
+          <p id="image-formats" class="hint">JPEG, PNG, or WebP</p>
+          <button id="submit-prediction" type="submit" disabled>Submit prediction</button>
+        </form>
+        <p id="upload-status" class="status" role="status"></p>
+      </section>
+
+      <section id="job-view" class="panel" aria-labelledby="job-heading" hidden>
+        <h2 id="job-heading" tabindex="-1">Prediction status</h2>
+        <p id="job-status" class="status" role="status"></p>
+        <button id="refresh-job" class="secondary" type="button" hidden>Refresh status</button>
+        <dl id="job-result" hidden>
+          <div>
+            <dt>Result</dt>
+            <dd id="job-label"></dd>
+          </div>
+          <div>
+            <dt>Anomaly score</dt>
+            <dd id="job-score"></dd>
+          </div>
+          <div>
+            <dt>Decision threshold</dt>
+            <dd id="job-threshold"></dd>
+          </div>
+          <div>
+            <dt>Model package ID</dt>
+            <dd id="job-package" class="identifier"></dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="panel" aria-labelledby="history-heading">
+        <div class="panel-heading">
+          <h2 id="history-heading">Prediction history</h2>
+          <button id="refresh-history" class="secondary" type="button">Refresh history</button>
+        </div>
+        <p id="history-status" class="status" role="status"></p>
+        <ul id="history-list" class="history-list" aria-labelledby="history-heading"></ul>
+        <div id="history-pages" class="history-pages" aria-label="History pages" role="group" hidden>
+          <button id="history-previous" class="secondary" type="button" disabled>Previous page</button>
+          <button id="history-next" class="secondary" type="button" disabled>Next page</button>
+        </div>
+      </section>
+    </div>
   </main>
 </body>
 </html>

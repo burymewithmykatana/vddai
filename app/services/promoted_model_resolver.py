@@ -188,18 +188,30 @@ class PromotedModelResolver:
     ) -> PinnedModelSelection:
         """Select from one validated v2 snapshot without exposing registry details."""
         with self._approved_snapshot(environment) as (connection, default, versions):
-            selected = requested_version if requested_version is not None else default
-            if selected is None:
+            if default is None:
                 raise PromotedModelResolutionError("Environment has no default model.")
-            if selected not in versions:
-                raise UnapprovedModelVersionError("Requested model is unavailable.")
-            candidate = self._read_approved_candidate(connection, selected)
-            return PinnedModelSelection(
-                candidate.model_version,
-                candidate.package_id,
-                candidate.package_manifest_sha256,
-                candidate,
-            )
+            selected = requested_version if requested_version is not None else default
+            return self._pin_approved_candidate(connection, versions, selected)
+
+    def resolve_approved_candidate(
+        self, environment: ModelStage, model_version: str
+    ) -> PinnedModelSelection:
+        """Validate an explicit approval for registry maintenance, including bootstrap."""
+        with self._approved_snapshot(environment) as (connection, _, versions):
+            return self._pin_approved_candidate(connection, versions, model_version)
+
+    def _pin_approved_candidate(
+        self, connection: sqlite3.Connection, versions: list[str], model_version: str
+    ) -> PinnedModelSelection:
+        if model_version not in versions:
+            raise UnapprovedModelVersionError("Requested model is unavailable.")
+        candidate = self._read_approved_candidate(connection, model_version)
+        return PinnedModelSelection(
+            candidate.model_version,
+            candidate.package_id,
+            candidate.package_manifest_sha256,
+            candidate,
+        )
 
     def list_approved_models(
         self, environment: ModelStage

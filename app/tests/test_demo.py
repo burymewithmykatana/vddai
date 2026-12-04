@@ -16,10 +16,14 @@ def test_demo_serves_same_origin_shell_and_assets():
     assert "form-action 'none'" in shell.headers["content-security-policy"]
     assert 'href="/demo/assets/demo.css"' in shell.text
     assert 'src="/demo/assets/demo.js"' in shell.text
+    assert 'src="/demo/assets/predictions.js"' in shell.text
 
     script = client.get("/demo/assets/demo.js")
+    predictions = client.get("/demo/assets/predictions.js")
     style = client.get("/demo/assets/demo.css")
     assert script.status_code == 200 and "javascript" in script.headers["content-type"]
+    assert predictions.status_code == 200
+    assert "javascript" in predictions.headers["content-type"]
     assert style.status_code == 200 and style.headers["content-type"].startswith(
         "text/css"
     )

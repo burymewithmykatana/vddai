@@ -280,13 +280,21 @@ def test_migration_preserves_effective_staging_default_or_aborts(
         if effective is None:
             with pytest.raises(PromotedModelResolutionError, match="no default"):
                 resolver.resolve_for_admission(ModelStage.STAGING)
+            with pytest.raises(PromotedModelResolutionError, match="no default"):
+                resolver.resolve_for_admission(ModelStage.STAGING, versions[-1])
         else:
             assert (
                 resolver.resolve_for_admission(ModelStage.STAGING).model_version
                 == effective
             )
+            assert (
+                resolver.resolve_for_admission(
+                    ModelStage.STAGING, versions[-1]
+                ).model_version
+                == versions[-1]
+            )
         assert (
-            resolver.resolve_for_admission(
+            resolver.resolve_approved_candidate(
                 ModelStage.STAGING, versions[-1]
             ).model_version
             == versions[-1]

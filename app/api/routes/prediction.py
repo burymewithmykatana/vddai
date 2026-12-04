@@ -255,9 +255,10 @@ def list_prediction_jobs(
     db: Session = Depends(get_db),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    owner_only: bool = False,
 ) -> list[PredictionRead]:
     query = db.query(Prediction)
-    if not current_user.is_admin:
+    if owner_only or not current_user.is_admin:
         query = query.filter(Prediction.user_id == current_user.id)
 
     return (

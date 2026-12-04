@@ -23,10 +23,12 @@ const familyNames = new Map([
   ["patchcore", "PatchCore"],
 ]);
 
-let accessToken = null;
+let activeSession = null;
 let signInRequest = null;
 let catalogRequest = null;
 let models = [];
+let defaultVersion = null;
+const predictions = createPredictionDemo(authenticatedRequest, refreshRejectedModel);
 
 function familyName(model) {
   return familyNames.get(model.model_family) ?? model.model_family;
@@ -41,17 +43,19 @@ function showSelection() {
   registryVersion.textContent = selected?.registry_model_version ?? "";
   packageId.textContent = selected?.package_id ?? "";
   modelDetails.hidden = !selected;
+  predictions.setModel(defaultVersion === null ? null : selected?.registry_model_version);
 }
 
 function clearCatalog() {
   models = [];
+  defaultVersion = null;
   modelSelect.replaceChildren(new Option("Select a model", ""));
   modelSelect.disabled = true;
   showSelection();
 }
 
 function endSession(message) {
-  accessToken = null;
+  activeSession = null;
   signInRequest?.abort();
   signInRequest = null;
   catalogRequest?.abort();
@@ -61,6 +65,7 @@ function endSession(message) {
   refreshButton.removeAttribute("aria-disabled");
   catalogStatus.textContent = "";
   clearCatalog();
+  predictions.close();
   catalogView.hidden = true;
   signOutButton.hidden = true;
   signInView.hidden = false;
@@ -70,7 +75,7 @@ function endSession(message) {
 
 function showCatalog(catalog, previousSelection) {
   models = catalog.models;
-  const defaultVersion = catalog.default_registry_version;
+  defaultVersion = catalog.default_registry_version;
   for (const model of models) {
     const version = model.registry_model_version;
     const sameFamily = models.some(
@@ -104,30 +109,51 @@ function showCatalog(catalog, previousSelection) {
   }
 }
 
-async function loadCatalog() {
-  if (!accessToken || catalogRequest) {
+async function authenticatedRequest(path, { method = "GET", body, signal }) {
+  const session = activeSession;
+  if (!session) {
+    return null;
+  }
+  const response = await fetch(path, {
+    method,
+    body,
+    headers: { Authorization: "Bearer " + session.token },
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (activeSession !== session || signal.aborted) {
+    return null;
+  }
+  if (response.status === 401 || response.status === 403) {
+    endSession("Your session ended. Sign in again.");
+    return null;
+  }
+  return response;
+}
+
+function refreshRejectedModel() {
+  catalogRequest?.abort();
+  catalogRequest = null;
+  void loadCatalog("");
+}
+
+async function loadCatalog(previousSelection = modelSelect.disabled ? null : modelSelect.value) {
+  if (!activeSession || catalogRequest) {
     return;
   }
 
   const request = new AbortController();
   catalogRequest = request;
-  const previousSelection = modelSelect.disabled ? null : modelSelect.value;
   clearCatalog();
   refreshButton.setAttribute("aria-disabled", "true");
   catalogStatus.textContent = "Loading model catalog…";
 
   try {
-    const response = await fetch("/models", {
-      headers: { Authorization: "Bearer " + accessToken },
-      cache: "no-store",
-      redirect: "error",
+    const response = await authenticatedRequest("/models", {
       signal: request.signal,
     });
-    if (catalogRequest !== request) {
-      return;
-    }
-    if (response.status === 401 || response.status === 403) {
-      endSession("Your session ended. Sign in again.");
+    if (!response || catalogRequest !== request) {
       return;
     }
     if (!response.ok) {
@@ -191,13 +217,14 @@ async function signIn(event) {
       throw new Error("Sign-in token is missing.");
     }
 
-    accessToken = session.access_token;
+    activeSession = { token: session.access_token };
     signInStatus.textContent = "";
     signInForm.reset();
     signInView.hidden = true;
     catalogView.hidden = false;
     signOutButton.hidden = false;
     catalogHeading.focus();
+    predictions.open();
     void loadCatalog();
   } catch {
     if (signInRequest === request) {
@@ -214,7 +241,7 @@ async function signIn(event) {
 
 signInForm.addEventListener("submit", signIn);
 signOutButton.addEventListener("click", () => endSession("Signed out."));
-refreshButton.addEventListener("click", loadCatalog);
+refreshButton.addEventListener("click", () => void loadCatalog());
 modelSelect.addEventListener("change", showSelection);
 window.addEventListener("pageshow", (event) => {
   if (event.persisted) {
