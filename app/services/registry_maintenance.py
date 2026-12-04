@@ -68,17 +68,19 @@ def resume_admission(
                 ]
                 if not selected:
                     try:
-                        resolver.resolve_for_admission(environment, "unapproved-probe")
+                        resolver.resolve_approved_candidate(
+                            environment, "unapproved-probe"
+                        )
                     except UnapprovedModelVersionError:
                         pass
                 for version in selected:
-                    admission_selection = resolver.resolve_for_admission(
+                    approved_selection = resolver.resolve_approved_candidate(
                         environment, version
                     )
                     pinned = resolver.resolve_pinned(
-                        admission_selection.model_version,
-                        admission_selection.package_id,
-                        admission_selection.package_manifest_sha256,
+                        approved_selection.model_version,
+                        approved_selection.package_id,
+                        approved_selection.package_manifest_sha256,
                     )
                     if pinned.candidate.model_family == "resnet18_knn":
                         from app.services.model_package_loader import (

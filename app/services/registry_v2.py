@@ -340,7 +340,9 @@ class RegistryV2:
                     rejection.append("A required validation metric did not pass.")
             try:
                 resolver = PromotedModelResolver(self.path, repository_root=self.root)
-                resolver.resolve_for_admission(environment, candidate.model_version)
+                resolver.resolve_approved_candidate(
+                    environment, candidate.model_version
+                )
                 selection = resolver.resolve_pinned(
                     candidate.model_version,
                     candidate.package_id,

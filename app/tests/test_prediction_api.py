@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -669,12 +671,16 @@ def test_get_missing_prediction_job(
     assert response.json()["detail"] == "Prediction job not found."
 
 
+@pytest.mark.parametrize("is_admin", [False, True])
 def test_prediction_history_is_owner_scoped_and_newest_first(
     client: TestClient,
     db: Session,
     test_user: User,
     auth_headers: dict[str, str],
+    is_admin: bool,
 ):
+    test_user.is_admin = is_admin
+    db.commit()
     first = create_queued_prediction(db, test_user.id)
     second = create_queued_prediction(db, test_user.id)
     other_user = User(
@@ -686,12 +692,27 @@ def test_prediction_history_is_owner_scoped_and_newest_first(
     db.add(other_user)
     db.commit()
     db.refresh(other_user)
-    create_queued_prediction(db, other_user.id)
+    other = create_queued_prediction(db, other_user.id)
 
     response = client.get("/predictions", headers=auth_headers)
 
     assert response.status_code == 200
-    assert [item["id"] for item in response.json()] == [second.id, first.id]
+    expected = [other.id, second.id, first.id] if is_admin else [second.id, first.id]
+    assert [item["id"] for item in response.json()] == expected
+
+    own_history = client.get(
+        "/predictions", headers=auth_headers, params={"owner_only": "true"}
+    )
+    assert own_history.status_code == 200
+    assert [item["id"] for item in own_history.json()] == [second.id, first.id]
+
+    own_page = client.get(
+        "/predictions",
+        headers=auth_headers,
+        params={"owner_only": "true", "limit": 1, "offset": 1},
+    )
+    assert own_page.status_code == 200
+    assert [item["id"] for item in own_page.json()] == [first.id]
 
 
 def test_completed_prediction_read_includes_score_and_lineage(
@@ -1955,6 +1976,41 @@ def test_omitted_and_approved_multipart_selectors_pin_exact_identity(
         assert row.selected_model_version == selected.model_version
         assert row.selected_package_id == selected.package_id
         assert row.selected_package_manifest_sha256 == selected.package_manifest_sha256
+
+
+def test_no_default_blocks_omitted_and_explicit_selection_and_cleans_upload(
+    client, db, auth_headers, monkeypatch, tmp_path
+):
+    from app.contracts.model_registry import ModelStage
+    from app.services.promoted_model_resolver import PromotedModelResolver
+
+    path = Path(settings.MODEL_REGISTRY_PATH)
+    resolver = PromotedModelResolver(path, repository_root=tmp_path)
+    approved = resolver.resolve_for_admission(ModelStage.PRODUCTION).model_version
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "UPDATE registry_defaults SET active_version = NULL "
+            "WHERE environment = 'production'"
+        )
+    store = configure_local_image_storage(monkeypatch, tmp_path / "objects")
+
+    for fields in (
+        {},
+        {"model_version": approved},
+        {"model_version": "unknown-model-version"},
+    ):
+        response = client.post(
+            "/predictions", headers=auth_headers, files=image_upload(), data=fields
+        )
+        assert response.status_code == 503
+        assert response.json() == {
+            "detail": "Prediction service is temporarily unavailable. Retry later."
+        }
+        assert response.headers["retry-after"] == str(
+            settings.PREDICTION_CAPACITY_RETRY_AFTER_SECONDS
+        )
+    assert db.query(Prediction).count() == 0
+    assert not any(path.is_file() for path in store.root_directory.rglob("*"))
 
 
 def test_openapi_exposes_optional_model_version():

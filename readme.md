@@ -304,15 +304,17 @@ uvicorn app.main:app --reload
 Development endpoints:
 
 - API: `http://localhost:8000`
-- Demo and model catalog: `http://localhost:8000/demo`
+- Inspection demo: `http://localhost:8000/demo`
 - OpenAPI documentation: `http://localhost:8000/docs`
 - Health endpoint: `http://localhost:8000/health`
 
 Open the demo and sign in with an active account on that API instance. Select
-an approved model to see its family, dataset category, registry version, and
-package ID. The browser keeps the session in page memory and clears it on sign-out
-or reload. API clients can read the same catalog with a Bearer token.
-See the [demo and model catalog contract](docs/engineering/production-readiness.md#r2-01-demo-and-model-catalog).
+an approved model, choose a JPEG, PNG, or WebP image, and submit it to follow
+the inspection. Open an earlier job from Prediction history. The browser keeps
+the session in page memory and clears it on sign-out or reload. If a submission
+could not be confirmed, check history before trying again.
+See the [model catalog](docs/engineering/production-readiness.md#r2-01-demo-and-model-catalog)
+and [prediction demo contract](docs/engineering/production-readiness.md#r2-02-prediction-demo).
 
 ### 6. Run tests
 
@@ -1018,7 +1020,8 @@ completed migrations and passed its health check.
 constrains its repository-relative artifact paths. Registry v2 allows up to two
 approved versions per environment. Omit the multipart `model_version` field
 on `POST /predictions` to use the environment default, or provide an approved
-registry version. Admission records the registry version, package ID, and
+registry version. Both forms of submission require a configured default.
+Admission records the registry version, package ID, and
 manifest SHA-256 together with the queued job. Retries and restarts use that
 same identity. The response's `model_version` continues to identify the
 package. `GET /health/model` reports the configured default and package ID,
@@ -1083,7 +1086,10 @@ only as `anomaly_score`.
 `GET /predictions/{id}` returns a single authorized result and safe image
 metadata without the object key or an internal backend location.
 `GET /predictions?limit=50&offset=0` returns newest-first history scoped to the
-current owner; administrators retain the existing cross-owner read privilege.
+current owner for regular accounts. Add `owner_only=true` to scope the list
+to the current owner for administrator accounts too. Administrators keep
+cross-owner access to the detail endpoint and to lists without the owner-only
+filter.
 PostgreSQL workers use row locking with `SKIP LOCKED` so concurrent workers do
 not claim the same eligible row.
 
