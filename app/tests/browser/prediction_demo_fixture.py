@@ -19,7 +19,7 @@ def serve(root: Path) -> None:
     os.environ.update(
         ENVIRONMENT="test",
         DATABASE_URL=f"sqlite:///{(root / 'accounts.db').as_posix()}",
-        JWT_SECRET_KEY="disposable-r2-02-browser-fixture-key",
+        JWT_SECRET_KEY="disposable-prediction-browser-fixture-key",
         METRICS_ENABLED="false",
         MAX_IMAGE_SIZE_MB="1",
         IMAGE_STORAGE_ROOT=str(root / "uploads"),
@@ -29,6 +29,7 @@ def serve(root: Path) -> None:
     import pytest
     import uvicorn
 
+    from app.core.security import create_access_token
     from app.db.session import SessionLocal
     from app.main import app
     from app.models.prediction import Prediction, PredictionStatus
@@ -77,6 +78,10 @@ def serve(root: Path) -> None:
                 else:
                     user.is_active = False
                 session.commit()
+
+        @app.post("/__fixture/expired-token/{user_id}")
+        def expired_token(user_id: int):
+            return {"access_token": create_access_token(user_id, timedelta(minutes=-1))}
 
         @app.post("/__fixture/review/{prediction_id}")
         def mark_needs_review(prediction_id: int):

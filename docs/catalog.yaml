@@ -116,3 +116,7 @@ documents:
     area: decisions
     kind: architecture-decision
     status: accepted
+  - path: docs/decisions/0018-owner-prediction-feedback.md
+    area: decisions
+    kind: architecture-decision
+    status: accepted

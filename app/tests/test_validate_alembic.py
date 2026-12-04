@@ -8,7 +8,7 @@ from scripts.validate_alembic import alembic_heads, validate_alembic_heads
 def test_current_repository_has_exactly_one_alembic_head() -> None:
     repository_root = Path(__file__).resolve().parents[2]
 
-    assert alembic_heads(repository_root) == ("20261201_05",)
+    assert alembic_heads(repository_root) == ("20261204_06",)
 
 
 @pytest.mark.parametrize(

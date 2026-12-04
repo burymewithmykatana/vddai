@@ -70,18 +70,22 @@ async function exercise(browser, base, evidence) {
       const fetchFromApp = window.fetch;
       window.holdNextHistory = false;
       window.holdNextPrediction = false;
+      window.holdNextFeedback = false;
       window.fetch = async (path, options) => {
         const response = await fetchFromApp(path, options);
         const isHistory = path.startsWith("/predictions?owner_only=true");
         const holdHistory = isHistory && window.holdNextHistory;
         const holdPrediction = window.holdNextPrediction && /^\/predictions\/\d+$/.test(path);
-        if (!holdHistory && !holdPrediction) {
+        const holdFeedback = window.holdNextFeedback && /^\/predictions\/\d+\/feedback$/.test(path);
+        if (!holdHistory && !holdPrediction && !holdFeedback) {
           return response;
         }
         if (holdHistory) {
           window.holdNextHistory = false;
-        } else {
+        } else if (holdPrediction) {
           window.holdNextPrediction = false;
+        } else {
+          window.holdNextFeedback = false;
         }
         return {
           ok: response.ok,
@@ -95,8 +99,13 @@ async function exercise(browser, base, evidence) {
                   delete window.releaseHistory;
                   resolve();
                 };
-              } else {
+              } else if (holdPrediction) {
                 window.releasePrediction = resolve;
+              } else {
+                window.releaseFeedback = () => {
+                  delete window.releaseFeedback;
+                  resolve();
+                };
               }
             });
             return result;
@@ -114,6 +123,10 @@ async function exercise(browser, base, evidence) {
     const historyRefresh = page.getByRole("button", { name: "Refresh history" });
     const nextPage = page.getByRole("button", { name: "Next page" });
     const previousPage = page.getByRole("button", { name: "Previous page" });
+    const feedbackLabel = page.getByRole("combobox", { name: "Your label" });
+    const saveFeedback = page.getByRole("button", { name: "Save feedback" });
+    const checkFeedback = page.getByRole("button", { name: "Check feedback" });
+    const feedbackView = page.locator("#prediction-feedback");
     const waitText = (id, label) => page.locator(id).getByText(label, { exact: true }).waitFor();
     const signIn = async (account) => {
       await email.fill(account.email);
@@ -181,10 +194,12 @@ async function exercise(browser, base, evidence) {
     const accepted = await go(202);
     const completedId = (await accepted.json()).prediction_id;
     await waitText("#job-status", "Queued for inspection.");
+    assert.equal(await feedbackView.isVisible(), false);
     await fixture("default/first");
     await fixture("default/second");
     await fixture("worker/start");
     await waitText("#job-status", "Processing image…");
+    assert.equal(await feedbackView.isVisible(), false);
 
     // Hold the real second-page response across the worker's terminal update.
     await fixture("history/" + adminId);
@@ -208,12 +223,55 @@ async function exercise(browser, base, evidence) {
     const completed = await verifyResult(completedId);
     assert.equal(completed.model_version, firstModel.package_id);
     assert.equal(completed.model_lineage.package_id, firstModel.package_id);
+    const feedbackUrl = base + "/predictions/" + completedId + "/feedback";
+    await feedbackLabel.waitFor();
+    await page.locator("#job-heading").press("Tab");
+    assert.equal(await feedbackLabel.evaluate(element => document.activeElement === element), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+    const humanLabel = completed.predicted_label === "normal" ? "anomalous" : "normal";
+    const feedbackCaption = humanLabel === "normal" ? "Normal" : "Anomalous";
+    await page.screenshot({ path: join(evidence, "feedback-form-320.png"), fullPage: true });
+    await feedbackLabel.press(humanLabel === "normal" ? "n" : "a");
+    assert.equal(await feedbackLabel.inputValue(), humanLabel);
+    await feedbackLabel.press("Tab");
+    assert.equal(await saveFeedback.evaluate(element => document.activeElement === element), true);
+
+    // Drop the PUT response after the real backend commits. The UI must recover by reading.
+    let savedBeforeDisconnect;
+    await page.route(feedbackUrl, async route => {
+      const response = await route.fetch();
+      savedBeforeDisconnect = response.status();
+      await route.abort();
+    }, { times: 1 });
+    await saveFeedback.press("Enter");
+    await waitText("#feedback-status", "Your feedback: " + feedbackCaption + ".");
+    assert.equal(savedBeforeDisconnect, 200);
+    assert.equal(await saveFeedback.isVisible(), false);
+    assert.equal(await page.locator("#feedback-heading").evaluate(element => document.activeElement === element), true);
+    const saved = await api.get(feedbackUrl, { headers: adminHeaders });
+    assert.equal(saved.status(), 200);
+    const savedFeedback = await saved.json();
+    assert.equal(savedFeedback.prediction_id, completedId);
+    assert.equal(savedFeedback.label, humanLabel);
+    assert.deepEqual(await verifyResult(completedId), completed);
     await page.screenshot({ path: join(evidence, "result-320.png"), fullPage: true });
 
     await fixture("review/" + completedId);
+    await page.route(feedbackUrl, route => route.fulfill({
+      status: 503,
+      json: { detail: "internal fixture feedback diagnostic" },
+    }), { times: 1 });
     await row(completedId).press("Enter");
     await waitText("#job-status", "Inspection needs review.");
     await verifyResult(completedId);
+    await waitText("#feedback-status", "Feedback is unavailable. Check feedback to try again.");
+    assert.equal(await page.getByText("internal fixture feedback diagnostic").count(), 0);
+    await checkFeedback.press("Enter");
+    await waitText("#feedback-status", "Your feedback: " + feedbackCaption + ".");
+    assert.deepEqual(await (await api.get(feedbackUrl, { headers: adminHeaders })).json(), savedFeedback);
+    const crossOwnerFeedback = await api.get(feedbackUrl, { headers: otherHeaders });
+    assert.equal(crossOwnerFeedback.status(), 404);
+    console.log("PASS mobile keyboard feedback, real durable save after disconnect, and readback from history");
 
     await field.setInputFiles(image);
     const failedId = (await (await go(202)).json()).prediction_id;
@@ -221,6 +279,7 @@ async function exercise(browser, base, evidence) {
     await fixture("worker/finish");
     await waitText("#job-status", "Inspection failed.");
     assert.equal(await page.locator("#job-result").isVisible(), false);
+    assert.equal(await feedbackView.isVisible(), false);
     assert.equal((await read(failedId)).failure_code, "inference_failed");
     assert.equal(await page.getByText("synthetic fixture failure").count(), 0);
 
@@ -235,6 +294,19 @@ async function exercise(browser, base, evidence) {
     assert.equal(await row(otherJobId).count(), 0);
     const unfiltered = await api.get(base + "/predictions", { headers: adminHeaders });
     assert.ok((await unfiltered.json()).some(item => item.id === otherJobId));
+
+    await nextPage.click();
+    await row(completedId).waitFor();
+    await page.evaluate(() => { window.holdNextFeedback = true; });
+    await row(completedId).press("Enter");
+    await page.waitForFunction(() => typeof window.releaseFeedback === "function");
+    await previousPage.click();
+    await row(failedId).press("Enter");
+    await waitText("#job-status", "Inspection failed.");
+    await page.evaluate(() => window.releaseFeedback());
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await feedbackView.isVisible(), false);
+    assert.equal(await page.locator("#feedback-status").textContent(), "");
 
     await field.setInputFiles(image);
     await fixture("default/second-only");
@@ -266,6 +338,9 @@ async function exercise(browser, base, evidence) {
     await page.evaluate(() => { window.holdNextPrediction = true; });
     await row(completedId).press("Enter");
     await page.waitForFunction(() => typeof window.releasePrediction === "function");
+    await page.evaluate(() => { window.holdNextFeedback = true; });
+    await row(completedId).press("Enter");
+    await page.waitForFunction(() => typeof window.releaseFeedback === "function");
     await page.evaluate(() => { window.holdNextHistory = true; });
     await historyRefresh.click();
     await page.waitForFunction(() => typeof window.releaseHistory === "function");
@@ -277,18 +352,37 @@ async function exercise(browser, base, evidence) {
     await page.evaluate(() => {
       window.releasePrediction();
       window.releaseHistory();
+      window.releaseFeedback();
     });
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await row(completedId).count(), 0);
     assert.equal(await history.locator("li").count(), 1);
     assert.equal(await page.locator("#job-view").isVisible(), false);
     assert.equal(await page.locator("#job-package").textContent(), "");
+    assert.equal(await feedbackView.isVisible(), false);
+    assert.equal(await page.locator("#feedback-status").textContent(), "");
 
     await fixture("account/" + otherId + "/inactive");
     await historyRefresh.click();
     await waitText("#sign-in-status", "Your session ended. Sign in again.");
     assert.equal(await history.locator("li").count(), 0);
+
+    await signIn(admin);
+    const expired = await api.post(base + "/__fixture/expired-token/" + adminId);
+    assert.equal(expired.status(), 200);
+    const expiredAuthorization = "Bearer " + (await expired.json()).access_token;
+    await page.route(feedbackUrl, route => route.continue({
+      headers: { ...route.request().headers(), authorization: expiredAuthorization },
+    }), { times: 1 });
+    await nextPage.click();
+    const expiredResponse = page.waitForResponse(response => response.url() === feedbackUrl);
+    await row(completedId).press("Enter");
+    assert.equal((await expiredResponse).status(), 401);
+    await waitText("#sign-in-status", "Your session ended. Sign in again.");
+    assert.equal(await feedbackView.isVisible(), false);
+    assert.equal(await history.locator("li").count(), 0);
     assert.deepEqual(jsErrors, []);
+    console.log("PASS delayed feedback isolation across job and session changes, and signed expired JWT rejection");
     console.log("PASS predictions, polling, pinned results, safe errors, owner history, and session isolation");
   } finally {
     await context.close();
@@ -296,7 +390,7 @@ async function exercise(browser, base, evidence) {
 }
 
 async function main() {
-  const evidence = mkdtempSync(join(process.env.VDDAI_BROWSER_EVIDENCE_DIR || tmpdir(), "r2-02-browser-"));
+  const evidence = mkdtempSync(join(process.env.VDDAI_BROWSER_EVIDENCE_DIR || tmpdir(), "r2-03-browser-"));
   const root = join(evidence, "fixture");
   mkdirSync(root);
   const log = openSync(join(evidence, "fixture.log"), "a");

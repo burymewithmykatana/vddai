@@ -12,6 +12,7 @@ detector tied to one product category.
 |---|---|
 | Run the API on my machine | [Local development](#local-development-api-on-the-host) |
 | Run the complete stack | [Docker development](#docker-development-all-services) |
+| Try a prediction and record feedback | [Demo walkthrough](docs/engineering/production-readiness.md#r2-03-human-feedback-and-usability) |
 | Run a reviewed immutable image | [Immutable image runtime](#w8d2-immutable-image-runtime) |
 | Configure the real model package | [Configuration](#configuration) and [Week 5 production inference](#week-5-production-inference) |
 | Understand prediction retries and recovery | [Prediction reliability and recovery](#prediction-reliability-and-recovery) and [ADR 0010](docs/decisions/0010-database-backed-prediction-reliability.md) |
@@ -1241,13 +1242,14 @@ work and its evidence, not future deadlines.
 Already implemented: product and data foundations, reproducible anomaly
 baseline, authenticated production inference, experiment and registry tooling,
 security and reliability gates, immutable image and staging configuration,
-and local observability and capacity verification.
+local observability and capacity verification, and an authenticated demo that
+records one human label per successful prediction.
 
 Open release conditions and deferred capabilities are recorded in
 [production readiness](docs/engineering/production-readiness.md) and
-[system requirements](docs/architecture/system-requirements.md). Human review
-and feedback, live deployment/pilot validation, and customer-facing packaging
-remain objectives rather than completed capabilities. Future version scope,
+[system requirements](docs/architecture/system-requirements.md). Live
+deployment, pilot validation, and customer-facing packaging remain open.
+Future version scope,
 priorities, task acceptance criteria and sequencing are not assigned here.
 
 ## License

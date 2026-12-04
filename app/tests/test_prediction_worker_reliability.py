@@ -11,6 +11,7 @@ from app.core.logging import LogError, LogEvent, setup_logging
 from app.db.base import Base
 from app.db.session import SessionLocal, engine
 from app.models.prediction import Prediction, PredictionStatus
+from app.models.user import User
 from app.services.image_storage_service import ImageStorageError
 from app.services.image_preprocessing_service import ImagePreprocessingService
 from app.tests.image_fixtures import png_with_declared_dimensions
@@ -40,6 +41,14 @@ def reset_database() -> None:
 def db() -> Session:
     session = SessionLocal()
     try:
+        with session.begin():
+            session.add(
+                User(
+                    id=1,
+                    email="worker-reliability@example.com",
+                    hashed_password="synthetic-worker-test-user",
+                )
+            )
         yield session
     finally:
         session.rollback()
