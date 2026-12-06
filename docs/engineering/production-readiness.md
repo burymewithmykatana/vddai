@@ -104,6 +104,47 @@ real-inference proof remains environment-specific release evidence. CI success
 does not make the full W7D4 release outcome green by itself and never authorizes
 merge, release, deployment, or model promotion.
 
+### R3-01 local application-image security evidence
+
+Independent review and QA passed the approved local Linux/amd64 remediation
+on 2026-12-05. The build used the reviewed diff on base
+`3912c628a46828ea352129836b452d4cc187b24d` and has configuration digest
+`sha256:6acc58c2ab9822d6f15f00d079d56b98371fdfbb641a33beb5aa21e2f6cdcbb1`.
+Both frozen packages produced identical preprocessing hashes, scores,
+thresholds, decisions and lineage through the API and worker on the local
+replacement and the published reference. See the
+[immutable review report](../reviews/2026-12-05-r3-01-image-security.md).
+
+Independent Trivy 0.77.0 scans reproduced the comparison with the same
+2026-12-04 database. These counts are package and advisory matches.
+
+| Scope | Critical, reference to replacement | High, reference to replacement |
+| --- | ---: | ---: |
+| Debian packages | 93 to 0 | 2,437 to 48 |
+| Python packages | 1 to 0 | 5 to 1 |
+
+The initial replacement had 13 distinct high advisories. The review identified two
+Zstandard copies covered by one advisory, from Debian and from the libraries
+bundled with Pillow. The strict Python audit passed for the pinned PyPI
+environment. The supplemental in-image audit could not query the alternate
+index Torch CPU version. The paired full-image scan and native component
+checks supply the image-specific evidence for this run.
+
+The approved Zstandard follow-up passed independent re-review and QA on local
+Linux/amd64 configuration digest
+`sha256:9cb7a79de01abc9f1054a80d38d74d1fc18378bc16f1e29c5806ff7bc18b54d2`.
+Both Zstandard copies were independently verified. The same-snapshot scan
+cleared CVE-2026-124851, leaving 12 distinct high advisories across 48 package
+and advisory matches, with zero critical matches. The API and worker produced
+the same validation and frozen-model results. See the
+[immutable re-review](../reviews/2026-12-05-r3-01-image-security-r2.md).
+
+The release decision requires a current scan and security disposition tied to
+the final published registry digest. The existing recovery rehearsal applies
+to the prior published candidate. Rebind recovery evidence to the final
+digest, obtain authorization for live staging, and record the HTTPS smoke,
+soak and capacity, retention approval, and external alert receiver status.
+
 ## W8D3 staging environment
 
 ADR 0014 defines the approved staging boundary: one Linux Docker Compose host,

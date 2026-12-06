@@ -81,7 +81,7 @@ The platform remains domain-agnostic so it can be adapted to printing, ceramics,
 
 ## Technology Stack
 
-- Python 3.14.3
+- Python 3.14.10
 - FastAPI
 - Pydantic v2
 - SQLAlchemy 2
@@ -249,7 +249,7 @@ transaction and concurrency contract.
 
 ### Prerequisites
 
-- Python 3.14.3
+- Python 3.14.10
 - Docker Desktop with Docker Compose
 - Git
 
@@ -265,7 +265,7 @@ python -m venv .venv
 ### 2. Install dependencies
 
 ```powershell
-python -m pip install --upgrade pip
+python -m pip install --upgrade "pip==26.3"
 python -m pip install -r requirements.txt
 python -m pip check
 ```

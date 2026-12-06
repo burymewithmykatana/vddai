@@ -13,3 +13,5 @@ Dockerfile text eol=lf
 *.toml text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf
+deploy/app-image/*.lock text eol=lf
+deploy/app-image/*.sh text eol=lf
