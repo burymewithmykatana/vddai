@@ -10,8 +10,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$ExpectedPythonVersion = "3.14.3"
-$ExpectedPipVersion = "26.2"
+$ExpectedPythonVersion = "3.14.10"
+$ExpectedPipVersion = "26.3"
 $RepositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $RequirementsPath = Join-Path $RepositoryRoot "requirements.txt"
 $VirtualEnvironmentPython = Join-Path $RepositoryRoot ".venv\Scripts\python.exe"

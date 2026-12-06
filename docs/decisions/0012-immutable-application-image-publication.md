@@ -15,9 +15,9 @@ registry and promotion contracts.
 
 ## Decision
 
-The application image is built from the pinned `python:3.14.3` base-image
-digest with a builder stage that creates the pinned Python environment and a
-minimal runtime stage. The runtime stage contains only that environment and
+The image uses digest-pinned Python 3.14.10 images on Debian Trixie for the
+builder and Debian slim Trixie for the runtime. The builder creates the
+pinned Python environment. The runtime stage contains that environment and
 the application runtime sources required by both processes: `app/`, `ml/`,
 `alembic/`, and `alembic.ini`. Tests, documentation, scripts, Git metadata,
 local uploads, generated model artifacts, registries, feature banks, datasets,
@@ -96,6 +96,24 @@ contract. `scripts/validate_immutable_image.py` verifies a locally built image
 ID and its OCI source labels. The hosted workflow verifies the source SHA labels
 before publication, runs the dependency audit, and records the registry digest
 and full immutable reference in the publication-job summary.
+
+## R3-01 base-image amendment
+
+The approved amendment replaces the original shared Python 3.14.3 base with
+separately pinned builder and slim runtime bases. The runtime installs the
+exact OpenSSL package set from a dated Debian snapshot verified with the
+Debian archive keyring. The application environment keeps pip 26.3, and
+the runtime removes the redundant base pip and its bundled ensurepip wheel.
+
+A network-isolated build compiles the Pillow 13.0.0 wheel from verified
+inputs with the upstream Brotli 1.2.1 update. The build records the repaired
+wheel's SHA-256 and verifies it before installation. The approved Zstandard
+follow-up pins Debian libzstd1 to 1.5.7+dfsg-1+deb13u1 and builds the separate
+Zstandard 1.6.0 library used by Pillow's libtiff in that same offline build.
+Retire the custom recipe after a pinned upstream wheel includes both fixes
+and the frozen preprocessing and both model-package parity checks pass on
+the replacement image.
+See the [R3-01 verification evidence](../engineering/production-readiness.md#r3-01-local-application-image-security-evidence).
 
 ## Registry v2 amendment
 
