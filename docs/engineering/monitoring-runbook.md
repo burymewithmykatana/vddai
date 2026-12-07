@@ -1,7 +1,7 @@
 # Pilot monitoring runbook
 
 - Status: Current
-- Scope: W9D4 local VDDAI pilot monitoring
+- Scope: Local VDDAI pilot monitoring and opt-in staging alert delivery
 
 ## Start a local monitoring session
 
@@ -219,6 +219,85 @@ repository root:
 promtool check config deploy/monitoring/prometheus/prometheus.yml
 promtool test rules deploy/monitoring/prometheus/alerts.test.yml
 ```
+
+## Staging alert delivery
+
+Use the immutable [staging launcher](production-readiness.md#w8d3-staging-environment)
+from the approved revision. Obtain the maintenance window, the relay and
+mailbox owner's approval, and authorization for the test messages.
+
+Set the following variables in the operator's staging launcher environment.
+Use the normal pinned application and dependency settings for staging.
+
+| Setting | Value |
+| --- | --- |
+| `VDDAI_STAGING_ALERTING` | `1` to enable alerting, or `0` for the default configuration |
+| `VDDAI_STAGING_SMTP_RELAY` | SMTP relay DNS hostname and port |
+| `VDDAI_STAGING_SMTP_USERNAME` | Relay account login |
+| `VDDAI_STAGING_SMTP_FROM` | Approved sender mailbox |
+| `VDDAI_STAGING_SMTP_TO` | Approved operator mailbox |
+| `VDDAI_STAGING_SMTP_PASSWORD_FILE` | Absolute path to the dedicated relay password file |
+| `VDDAI_STAGING_CANARY_DIR` | Absolute path to the dedicated canary directory for delivery confirmation |
+
+Store the password file outside the checkout and model artifact tree. On
+Linux, give the file owner-only read access and set the owner to the UID used
+by the pinned Alertmanager container. Inspect the pinned image's configured
+user before provisioning the mount. Keep the file and endpoint credentials
+out of command output and release evidence. The launcher uses Compose
+inline configs and requires Compose 2.23.1 or newer.
+
+Run `python scripts/run_staging_compose.py config --quiet` with alerting
+enabled. During the approved window, use the staging drain and restart
+procedure for the API and worker. Start `prometheus` and `alertmanager` using
+the same launcher and project. The monitoring services inherit the staging
+network without host-facing ports. Verify both scrape targets are up from
+inside the project and confirm that public HTTPS `/metrics` returns `404`.
+
+### Confirm delivery with a temporary rule
+
+Before starting Prometheus for the delivery test, provision an empty
+`VDDAI_STAGING_CANARY_DIR` outside the checkout, model artifacts and secret
+directories. Use owner-controlled permissions. The Prometheus container
+needs read and traverse access, for example an operator-owned directory
+with mode `0755`. The launcher mounts this directory read-only. The setting
+can be omitted for the alerting deployment after delivery has been verified.
+
+During the approved test, publish the following as `alert-delivery-test.yml`
+in that directory. Use a regular readable file and rename a complete
+temporary file into place on the host so Prometheus sees a complete write.
+
+```yaml
+groups:
+  - name: staging-alert-delivery-test
+    rules:
+      - alert: VDDAIStagingDeliveryTest
+        expr: vector(1) == 1
+        labels:
+          severity: info
+        annotations:
+          runbook: docs/engineering/monitoring-runbook.md#confirm-delivery-with-a-temporary-rule
+```
+
+Validate the config and then reload Prometheus with the launcher:
+
+```powershell
+python scripts/run_staging_compose.py exec -T prometheus /bin/promtool check config /etc/prometheus/prometheus.yml
+python scripts/run_staging_compose.py kill -s SIGHUP prometheus
+```
+
+Verify the rule in the private Prometheus `/api/v1/rules` response and ask the
+designated recipient to confirm the firing email. Atomically replace the
+canary file with the same rule and `expr: vector(0) == 1`, then repeat the
+validation and reload. Confirm the recovery email. Remove the temporary
+`alert-delivery-test.yml`, validate and reload once more, and confirm the
+canary is absent while the shared alerts remain loaded. Record the test name,
+image digests, confirmation times and recipient role.
+
+To roll back, stop the two monitoring services with alerting still enabled.
+Then set `VDDAI_STAGING_ALERTING=0` and restore the prior API and worker
+settings during an approved window. Keep the current app image, volumes
+and dependency identities for a monitoring-only rollback. Check the normal
+staging health endpoints after the restart. [Staging alerting ADR](../decisions/0019-private-staging-alert-delivery.md)
 
 ## Registry v2 quality windows
 

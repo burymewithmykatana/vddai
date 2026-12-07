@@ -1,0 +1,30 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 3s
+  evaluation_interval: 15s
+  external_labels:
+    environment: staging
+
+storage:
+  tsdb:
+    retention:
+      time: 7d
+      size: 512MB
+
+rule_files:
+  - alerts.yml
+  # Promtool accepts an empty canary glob during normal operation.
+  - operator-canary/alert-delivery-test*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: vddai-api
+    static_configs:
+      - targets: ["api:9108"]
+  - job_name: vddai-worker
+    static_configs:
+      - targets: ["worker:9109"]

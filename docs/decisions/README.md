@@ -23,6 +23,7 @@ their status or an amendment explicitly says otherwise.
 | [`0016`](0016-hs256-jwt-provider-and-strict-audit.md) | Accepted | HS256 JWT provider and strict dependency audit |
 | [`0017`](0017-bounded-multi-model-serving.md) | Accepted | Bounded multi-model serving |
 | [`0018`](0018-owner-prediction-feedback.md) | Accepted | Owner prediction feedback |
+| [`0019`](0019-private-staging-alert-delivery.md) | Accepted | Private staging alert delivery |
 
 Create the next zero-padded number for a new decision. Preserve historical
 context, record consequences, and mark replaced decisions as superseded rather

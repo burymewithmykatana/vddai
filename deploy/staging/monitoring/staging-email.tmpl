@@ -1,0 +1,18 @@
+{{ define "staging.subject" -}}
+VDDAI staging {{ .Status }} {{ .CommonLabels.alertname }}
+{{- end }}
+{{ define "staging.text" -}}
+VDDAI staging {{ .Status }}
+{{ range .Alerts -}}
+{{ .Labels.alertname }} ({{ .Labels.severity }})
+Runbook {{ .Annotations.runbook }}
+{{ end -}}
+{{- end }}
+{{ define "staging.html" -}}
+<p>VDDAI staging {{ .Status }}</p>
+<ul>
+{{ range .Alerts -}}
+<li>{{ .Labels.alertname }} ({{ .Labels.severity }})<br>Runbook {{ .Annotations.runbook }}</li>
+{{ end -}}
+</ul>
+{{- end }}
