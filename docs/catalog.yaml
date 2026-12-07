@@ -120,3 +120,7 @@ documents:
     area: decisions
     kind: architecture-decision
     status: accepted
+  - path: docs/decisions/0019-private-staging-alert-delivery.md
+    area: decisions
+    kind: architecture-decision
+    status: accepted

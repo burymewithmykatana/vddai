@@ -87,7 +87,11 @@ def test_staging_compose_uses_immutable_images_and_internal_dependencies(
 
     assert (
         run_staging_compose.run_staging_compose(
-            ["config", "--quiet"], environ=_staging_environment(env_file)
+            ["config", "--quiet"],
+            environ={
+                **_staging_environment(env_file),
+                "VDDAI_STAGING_CANARY_DIR": "unused-with-alerting-disabled",
+            },
         )
         == 0
     )
@@ -97,7 +101,18 @@ def test_staging_compose_uses_immutable_images_and_internal_dependencies(
     assert '"ports": ["5432:5432"]' not in observed_document
     assert '"ports": ["6379:6379"]' not in observed_document
     assert '"ports": ["80:80", "443:443"]' in observed_document
-    services = json.loads(observed_document)["services"]
+    document = json.loads(observed_document)
+    services = document["services"]
+    assert set(services) == {
+        "api",
+        "worker",
+        "maintenance",
+        "postgres",
+        "redis",
+        "caddy",
+    }
+    assert "configs" not in document and "secrets" not in document
+    assert "METRICS_BIND_MODE" not in services["api"]["environment"]
     maintenance = services["maintenance"]
     assert maintenance["read_only"] and maintenance["profiles"] == ["maintenance"]
     assert (
@@ -112,6 +127,218 @@ def test_staging_compose_uses_immutable_images_and_internal_dependencies(
     assert "/app/artifacts:ro" in observed_document
     assert "http://localhost:8000/health/model" in observed_document
     assert ".:/app" not in observed_document
+
+
+def _alerting_environment(env_file: Path) -> dict[str, str]:
+    _write_staging_environment(env_file)
+    password_file = env_file.with_name("smtp-password")
+    password_file.write_text("test-relay-password\n", encoding="utf-8")
+    password_file.chmod(0o600)
+    return {
+        **_staging_environment(env_file),
+        "VDDAI_STAGING_ALERTING": "1",
+        "VDDAI_STAGING_SMTP_RELAY": "smtp.example.test:587",
+        "VDDAI_STAGING_SMTP_USERNAME": "operator-relay",
+        "VDDAI_STAGING_SMTP_FROM": "alerts@example.test",
+        "VDDAI_STAGING_SMTP_TO": "operator@example.test",
+        "VDDAI_STAGING_SMTP_PASSWORD_FILE": str(password_file),
+    }
+
+
+def test_staging_alerting_keeps_metrics_private_and_credentials_file_backed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = _alerting_environment(tmp_path / "staging.env")
+    captured = []
+
+    def fake_run(command, *, input, **_kwargs):
+        assert command[-2:] == ["config", "--quiet"]
+        assert "test-relay-password" not in input
+        captured.append(json.loads(input))
+        return subprocess.CompletedProcess(command, returncode=0)
+
+    monkeypatch.setattr(run_staging_compose.subprocess, "run", fake_run)
+    assert (
+        run_staging_compose.run_staging_compose(
+            ["config", "--quiet"], environ=environment
+        )
+        == 0
+    )
+    document = captured[0]
+    services = document["services"]
+    assert {name for name, service in services.items() if "ports" in service} == {
+        "caddy"
+    }
+    for role in ("api", "worker"):
+        assert services[role]["image"] == environment["VDDAI_APPLICATION_IMAGE"]
+        assert services[role]["environment"]["METRICS_ENABLED"] == "true"
+        assert services[role]["environment"]["METRICS_BIND_MODE"] == "container"
+    for role in ("prometheus", "alertmanager"):
+        assert "@sha256:" in services[role]["image"]
+        assert "env_file" not in services[role]
+        assert "privileged" not in services[role]
+        assert "network_mode" not in services[role]
+        assert "depends_on" not in services[role]
+    assert "/etc/prometheus/operator-canary" not in json.dumps(services)
+    assert "--cluster.listen-address=" in services["alertmanager"]["command"]
+    assert not any("smtp" in key.lower() for key in services["api"]["environment"])
+    secret = services["alertmanager"]["secrets"][0]
+    assert (
+        document["secrets"][secret["source"]]["file"]
+        == Path(environment["VDDAI_STAGING_SMTP_PASSWORD_FILE"]).as_posix()
+    )
+    settings = json.loads(document["configs"]["staging_alertmanager"]["content"])
+    email = settings["receivers"][0]["email_configs"][0]
+    assert email["to"] == environment["VDDAI_STAGING_SMTP_TO"]
+    assert email["require_tls"] and email["send_resolved"]
+    assert "auth_password" not in email
+    assert email["auth_password_file"] == secret["target"]
+
+
+@pytest.mark.parametrize("has_rule", [False, True])
+def test_staging_alert_canary_mount_is_read_only_and_prometheus_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_rule: bool
+) -> None:
+    environment = _alerting_environment(tmp_path / "staging.env")
+    canary = tmp_path / "operator-canary"
+    canary.mkdir()
+    if has_rule:
+        (canary / "alert-delivery-test.yml").write_text(
+            "groups: []\n", encoding="utf-8"
+        )
+    environment["VDDAI_STAGING_CANARY_DIR"] = str(canary)
+    captured = []
+
+    def fake_run(command, *, input, **_kwargs):
+        captured.append(json.loads(input))
+        return subprocess.CompletedProcess(command, returncode=0)
+
+    monkeypatch.setattr(run_staging_compose.subprocess, "run", fake_run)
+    assert (
+        run_staging_compose.run_staging_compose(
+            ["config", "--quiet"], environ=environment
+        )
+        == 0
+    )
+    services = captured[0]["services"]
+    assert {
+        "type": "bind",
+        "source": canary.resolve().as_posix(),
+        "target": "/etc/prometheus/operator-canary",
+        "read_only": True,
+        "bind": {"create_host_path": False},
+    } in services["prometheus"]["volumes"]
+    assert "/etc/prometheus/alerts.yml:ro" in json.dumps(services["prometheus"])
+    assert "ports" not in services["prometheus"]
+    assert all(
+        canary.as_posix() not in json.dumps(service)
+        for name, service in services.items()
+        if name != "prometheus"
+    )
+
+
+@pytest.mark.parametrize(
+    "kind", ["relative", "missing", "settings", "artifacts", "mixed"]
+)
+def test_staging_alert_canary_rejects_unsafe_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    environment = _alerting_environment(tmp_path / "staging.env")
+    directory = {
+        "relative": Path("relative-path"),
+        "missing": tmp_path / "missing",
+        "settings": tmp_path,
+        "artifacts": tmp_path / "artifacts",
+        "mixed": tmp_path / "mixed",
+    }[kind]
+    if kind == "mixed":
+        directory.mkdir()
+        (directory / "other.yml").touch()
+    environment["VDDAI_STAGING_CANARY_DIR"] = str(directory)
+    monkeypatch.setattr(
+        run_staging_compose.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("invalid canary reached Compose"),
+    )
+    with pytest.raises(
+        run_staging_compose.StagingComposeValidationError,
+        match="VDDAI_STAGING_CANARY_DIR",
+    ):
+        run_staging_compose.run_staging_compose(
+            ["config", "--quiet"], environ=environment
+        )
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("VDDAI_STAGING_ALERTING", "true"),
+        ("VDDAI_STAGING_SMTP_RELAY", ""),
+        ("VDDAI_STAGING_SMTP_RELAY", "smtp.example.test:65536"),
+        ("VDDAI_STAGING_SMTP_RELAY", "smtp.example.test:587\nother"),
+        ("VDDAI_STAGING_SMTP_USERNAME", "${SMTP_TOKEN}"),
+        ("VDDAI_STAGING_SMTP_FROM", "Operator <alerts@example.test>"),
+        ("VDDAI_STAGING_SMTP_TO", "first@example.test,second@example.test"),
+        ("VDDAI_STAGING_SMTP_PASSWORD_FILE", "password.txt"),
+    ],
+)
+def test_staging_alerting_rejects_invalid_configuration_before_compose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: str
+) -> None:
+    environment = _alerting_environment(tmp_path / "staging.env")
+    environment[key] = value
+    monkeypatch.setattr(
+        run_staging_compose.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("invalid input reached Compose"),
+    )
+    with pytest.raises(run_staging_compose.StagingComposeValidationError, match=key):
+        run_staging_compose.run_staging_compose(
+            ["config", "--quiet"], environ=environment
+        )
+
+
+@pytest.mark.parametrize(
+    "file_kind", ["staging environment", "artifact", "missing", "empty"]
+)
+def test_staging_alerting_rejects_unsuitable_password_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_kind: str
+) -> None:
+    env_file = tmp_path / "staging.env"
+    environment = _alerting_environment(env_file)
+    if file_kind == "staging environment":
+        key = env_file
+    elif file_kind == "artifact":
+        key = tmp_path / "artifacts" / "not-a-relay-secret"
+        key.write_text("test value", encoding="utf-8")
+    else:
+        key = tmp_path / "unusable-secret"
+        if file_kind == "empty":
+            key.touch()
+    environment["VDDAI_STAGING_SMTP_PASSWORD_FILE"] = str(key)
+    monkeypatch.setattr(
+        run_staging_compose.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("invalid input reached Compose"),
+    )
+    with pytest.raises(
+        run_staging_compose.StagingComposeValidationError, match="SMTP_PASSWORD_FILE"
+    ):
+        run_staging_compose.run_staging_compose(
+            ["config", "--quiet"], environ=environment
+        )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+def test_staging_alerting_rejects_group_readable_password_file(tmp_path: Path) -> None:
+    environment = _alerting_environment(tmp_path / "staging.env")
+    Path(environment["VDDAI_STAGING_SMTP_PASSWORD_FILE"]).chmod(0o640)
+    with pytest.raises(
+        run_staging_compose.StagingComposeValidationError, match="owner-only"
+    ):
+        run_staging_compose.run_staging_compose(
+            ["config", "--quiet"], environ=environment
+        )
 
 
 @pytest.mark.parametrize(

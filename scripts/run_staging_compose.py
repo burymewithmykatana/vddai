@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
@@ -34,7 +35,20 @@ STAGING_FQDN_ENVIRONMENT_VARIABLE = "VDDAI_STAGING_FQDN"
 POSTGRES_IMAGE_ENVIRONMENT_VARIABLE = "VDDAI_POSTGRES_IMAGE"
 REDIS_IMAGE_ENVIRONMENT_VARIABLE = "VDDAI_REDIS_IMAGE"
 CADDY_IMAGE_ENVIRONMENT_VARIABLE = "VDDAI_CADDY_IMAGE"
+STAGING_ALERTING_ENVIRONMENT_VARIABLE = "VDDAI_STAGING_ALERTING"
+STAGING_CANARY_DIR_ENVIRONMENT_VARIABLE = "VDDAI_STAGING_CANARY_DIR"
 STAGING_COMPOSE_PROJECT_NAME = "vddai-staging"
+_PROMETHEUS_IMAGE = (
+    "docker.io/prom/prometheus:v3.16.0"
+    "@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
+)
+_ALERTMANAGER_IMAGE = (
+    "docker.io/prom/alertmanager:v0.35.1"
+    "@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36"
+)
+_SMTP_PASSWORD_MOUNT = "/run/secrets/vddai_staging_smtp_password"
+_CANARY_FILENAME = "alert-delivery-test.yml"
+_CANARY_DIRECTORY_MOUNT = "/etc/prometheus/operator-canary"
 _IMAGE_REFERENCE_PATTERN = re.compile(
     r"^[a-z0-9][a-z0-9._-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)*"
     r"@sha256:[0-9a-f]{64}$"
@@ -288,6 +302,207 @@ def staging_fqdn_from_environment(environ: Mapping[str, str] | None = None) -> s
     return fqdn.lower()
 
 
+def _smtp_password_file(
+    value: str, *, repository_root: Path, staging_env_file: Path, artifacts: Path
+) -> Path:
+    supplied = Path(value)
+    try:
+        if not supplied.is_absolute() or any(char in value for char in "\r\n$"):
+            raise ValueError
+        path = supplied.resolve(strict=True)
+        info = path.stat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_size == 0
+            or path == staging_env_file
+            or path.is_relative_to(repository_root)
+            or path.is_relative_to(artifacts.resolve())
+            or any(char in str(path) for char in "\r\n$")
+            or (os.name == "posix" and info.st_mode & 0o077)
+        ):
+            raise ValueError
+    except (OSError, ValueError, RuntimeError):
+        raise StagingComposeValidationError(
+            "VDDAI_STAGING_SMTP_PASSWORD_FILE must name a dedicated nonempty "
+            "host-managed file outside the repository and artifact tree, "
+            "with owner-only permissions on Linux."
+        ) from None
+    return path
+
+
+def _smtp_settings(environ: Mapping[str, str]) -> dict[str, str]:
+    relay = environ.get("VDDAI_STAGING_SMTP_RELAY", "")
+    host, separator, port = relay.rpartition(":")
+    if (
+        not separator
+        or not _FQDN_PATTERN.fullmatch(host)
+        or not re.fullmatch(r"[1-9][0-9]{0,4}", port)
+        or int(port) > 65535
+    ):
+        raise StagingComposeValidationError(
+            "VDDAI_STAGING_SMTP_RELAY must be a DNS hostname and port."
+        )
+    username = environ.get("VDDAI_STAGING_SMTP_USERNAME", "")
+    if not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,254}", username):
+        raise StagingComposeValidationError(
+            "VDDAI_STAGING_SMTP_USERNAME must be a simple SMTP login."
+        )
+    email = {
+        "from": environ.get("VDDAI_STAGING_SMTP_FROM", ""),
+        "to": environ.get("VDDAI_STAGING_SMTP_TO", ""),
+    }
+    for key, address in email.items():
+        local, _, domain = address.rpartition("@")
+        if (
+            len(address) > 254
+            or not re.fullmatch(r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*", local)
+            or len(local) > 64
+            or not _FQDN_PATTERN.fullmatch(domain)
+        ):
+            raise StagingComposeValidationError(
+                f"VDDAI_STAGING_SMTP_{key.upper()} must be one mailbox address."
+            )
+    return {**email, "smarthost": relay, "auth_username": username}
+
+
+def _canary_directory(value: str, *, protected_paths: Sequence[Path]) -> Path:
+    supplied = Path(value)
+    try:
+        if not supplied.is_absolute() or any(char in value for char in "\r\n$"):
+            raise ValueError
+        path = supplied.resolve(strict=True)
+        if (
+            not path.is_dir()
+            or any(char in str(path) for char in "\r\n$")
+            or any(
+                path.is_relative_to(protected) or protected.is_relative_to(path)
+                for protected in protected_paths
+            )
+            or (os.name == "posix" and path.stat().st_mode & 0o022)
+            or any(
+                entry.name != _CANARY_FILENAME
+                or entry.is_symlink()
+                or not entry.is_file()
+                for entry in path.iterdir()
+            )
+        ):
+            raise ValueError
+    except (OSError, ValueError, RuntimeError):
+        raise StagingComposeValidationError(
+            "VDDAI_STAGING_CANARY_DIR must be a dedicated absolute operator "
+            "directory, separate from repository files, artifacts and secrets. "
+            "It may contain only a regular alert-delivery-test.yml file."
+        ) from None
+    return path
+
+
+def _add_staging_alerting(
+    document: dict[str, Any],
+    environ: Mapping[str, str],
+    *,
+    staging_env_file: Path,
+    artifacts: Path,
+) -> None:
+    smtp = _smtp_settings(environ)
+    root = Path(__file__).resolve().parents[1]
+    password = _smtp_password_file(
+        environ.get("VDDAI_STAGING_SMTP_PASSWORD_FILE", ""),
+        repository_root=root,
+        staging_env_file=staging_env_file,
+        artifacts=artifacts,
+    )
+    monitoring = root / "deploy" / "staging" / "monitoring"
+    rules = root / "deploy" / "monitoring" / "prometheus" / "alerts.yml"
+    receiver = "pilot-operator"
+    alertmanager_config = {
+        "route": {
+            "receiver": receiver,
+            "group_by": ["alertname", "severity"],
+            "group_wait": "15s",
+            "group_interval": "1m",
+            "repeat_interval": "4h",
+        },
+        "templates": ["/etc/alertmanager/staging-email.tmpl"],
+        "receivers": [
+            {
+                "name": receiver,
+                "email_configs": [
+                    {
+                        **smtp,
+                        "auth_password_file": _SMTP_PASSWORD_MOUNT,
+                        "require_tls": True,
+                        "send_resolved": True,
+                        "headers": {"Subject": '{{ template "staging.subject" . }}'},
+                        "text": '{{ template "staging.text" . }}',
+                        "html": '{{ template "staging.html" . }}',
+                    }
+                ],
+            }
+        ],
+    }
+    document["configs"] = {
+        "staging_alertmanager": {"content": json.dumps(alertmanager_config)}
+    }
+    document["secrets"] = {"staging_smtp_password": {"file": password.as_posix()}}
+    services = document["services"]
+    for name in ("api", "worker"):
+        services[name]["environment"].update(
+            METRICS_ENABLED="true", METRICS_BIND_MODE="container"
+        )
+    services["prometheus"] = {
+        "image": _PROMETHEUS_IMAGE,
+        "restart": "unless-stopped",
+        "command": [
+            "--config.file=/etc/prometheus/prometheus.yml",
+            "--storage.tsdb.path=/prometheus",
+        ],
+        "volumes": [
+            f"{monitoring / 'prometheus.yml'}:/etc/prometheus/prometheus.yml:ro",
+            f"{rules}:/etc/prometheus/alerts.yml:ro",
+            "staging_prometheus_data:/prometheus",
+        ],
+    }
+    if canary_location := environ.get(STAGING_CANARY_DIR_ENVIRONMENT_VARIABLE):
+        canary = _canary_directory(
+            canary_location,
+            protected_paths=(root, artifacts.resolve(), staging_env_file, password),
+        )
+        services["prometheus"]["volumes"].append(
+            {
+                "type": "bind",
+                "source": canary.as_posix(),
+                "target": _CANARY_DIRECTORY_MOUNT,
+                "read_only": True,
+                "bind": {"create_host_path": False},
+            }
+        )
+    services["alertmanager"] = {
+        "image": _ALERTMANAGER_IMAGE,
+        "restart": "unless-stopped",
+        "command": [
+            "--config.file=/etc/alertmanager/alertmanager.yml",
+            "--storage.path=/alertmanager",
+            "--cluster.listen-address=",
+        ],
+        "configs": [
+            {
+                "source": "staging_alertmanager",
+                "target": "/etc/alertmanager/alertmanager.yml",
+            }
+        ],
+        "secrets": [
+            {"source": "staging_smtp_password", "target": _SMTP_PASSWORD_MOUNT}
+        ],
+        "volumes": [
+            f"{monitoring / 'staging-email.tmpl'}:/etc/alertmanager/staging-email.tmpl:ro",
+            "staging_alertmanager_data:/alertmanager",
+        ],
+    }
+    document["volumes"].update(
+        staging_prometheus_data=None, staging_alertmanager_data=None
+    )
+
+
 def staging_compose_document(
     *,
     application_image: str,
@@ -447,6 +662,18 @@ def run_staging_compose(
             variable_name=CADDY_IMAGE_ENVIRONMENT_VARIABLE,
         ),
     )
+    alerting = effective_environ.get(STAGING_ALERTING_ENVIRONMENT_VARIABLE, "0")
+    if alerting not in {"0", "1"}:
+        raise StagingComposeValidationError(
+            "VDDAI_STAGING_ALERTING must be exactly 0 or 1."
+        )
+    if alerting == "1":
+        _add_staging_alerting(
+            document,
+            effective_environ,
+            staging_env_file=environment_file,
+            artifacts=Path(artifacts_path),
+        )
     result = subprocess.run(
         [
             "docker",
